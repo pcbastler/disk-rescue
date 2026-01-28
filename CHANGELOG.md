@@ -33,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Gitea Actions workflows for CI, releases, and auto-changelog
 
 ### Changed
+- Improve performance and spacing of the 2D chunk map display during recovery, enhancing the visual feedback and responsiveness of the map.
 - Refactor `run.rs` into a modular chunk processing structure, enhancing the maintainability and flexibility of the recovery process.
 - Change the log level of improved chunk processing details from **info** to **debug**, reducing verbosity for standard operation logs.
 - Refactor `main.rs` into a modular CLI and command structure, enhancing maintainability and scalability of the codebase.
