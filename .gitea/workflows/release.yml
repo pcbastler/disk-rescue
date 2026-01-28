@@ -93,6 +93,76 @@ jobs:
         id: version
         run: echo "version=${GITHUB_REF_NAME}" >> $GITHUB_OUTPUT
 
+      - name: Update CHANGELOG for release
+        run: |
+          VERSION=${{ steps.version.outputs.version }}
+          DATE=$(date +%Y-%m-%d)
+          VERSION_NUM=${VERSION#v}  # Remove 'v' prefix for changelog
+
+          python3 << PYTHON_SCRIPT
+          import re
+          from datetime import date
+
+          version = "${VERSION_NUM}"
+          release_date = "${DATE}"
+
+          with open('CHANGELOG.md', 'r') as f:
+              content = f.read()
+
+          # Replace [Unreleased] header with version, keeping content
+          # Find the unreleased section
+          unreleased_pattern = r'(## \[Unreleased\])(.*?)((?=\n---|\n## \[|$))'
+          match = re.search(unreleased_pattern, content, re.DOTALL)
+
+          if match:
+              unreleased_content = match.group(2)
+
+              # Create new unreleased section (empty) and versioned section
+              new_unreleased = "## [Unreleased]\n\n### Added\n\n### Changed\n\n### Fixed\n"
+              new_version_section = f"\n---\n\n## [{version}] - {release_date}{unreleased_content}"
+
+              # Replace
+              content = content[:match.start()] + new_unreleased + new_version_section + content[match.end():]
+
+              # Update links at bottom
+              repo_url = "https://git.apps.pcbastler.de/things/disk-rescue"
+
+              # Find existing Unreleased link and update it
+              content = re.sub(
+                  r'\[Unreleased\]: .+',
+                  f'[Unreleased]: {repo_url}/compare/v{version}...HEAD',
+                  content
+              )
+
+              # Add new version link if not exists
+              if f'[{version}]:' not in content:
+                  # Find where links section ends
+                  content = content.rstrip() + f'\n[{version}]: {repo_url}/releases/tag/v{version}\n'
+
+          with open('CHANGELOG.md', 'w') as f:
+              f.write(content)
+
+          print(f"CHANGELOG.md updated for version {version}")
+          PYTHON_SCRIPT
+
+          echo "Updated CHANGELOG.md:"
+          head -50 CHANGELOG.md
+
+      - name: Commit CHANGELOG update
+        run: |
+          git config user.name "Release Bot"
+          git config user.email "release-bot@pcbastler.de"
+
+          git add CHANGELOG.md
+
+          if git diff --staged --quiet; then
+            echo "No CHANGELOG changes to commit"
+          else
+            git commit -m "[release] [skip ci] Update CHANGELOG for ${{ steps.version.outputs.version }}"
+            git push origin HEAD:main
+            echo "CHANGELOG updated and pushed"
+          fi
+
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
@@ -104,31 +174,42 @@ jobs:
           find artifacts -name "*.tar.gz*" -exec cp {} release/ \;
           ls -la release/
 
-      - name: Generate release notes
-        id: release_notes
+      - name: Extract release notes from CHANGELOG
         run: |
           VERSION=${{ steps.version.outputs.version }}
+          VERSION_NUM=${VERSION#v}
 
-          # Get previous tag
-          PREV_TAG=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo "")
+          python3 << PYTHON_SCRIPT
+          import re
 
-          # Generate changelog from commits
-          if [ -n "$PREV_TAG" ]; then
-            echo "## Changes since ${PREV_TAG}" > release_notes.md
-            echo "" >> release_notes.md
-            git log "${PREV_TAG}..HEAD" --pretty=format:"- %s" >> release_notes.md
-          else
-            echo "## Initial Release" > release_notes.md
-            echo "" >> release_notes.md
-            echo "First release of disk-rescue." >> release_notes.md
-          fi
+          version = "${VERSION_NUM}"
 
-          echo "" >> release_notes.md
-          echo "## Checksums" >> release_notes.md
-          echo "\`\`\`" >> release_notes.md
+          with open('CHANGELOG.md', 'r') as f:
+              content = f.read()
+
+          # Extract the section for this version
+          pattern = rf'## \[{re.escape(version)}\] - \d{{4}}-\d{{2}}-\d{{2}}(.*?)(?=\n---|\n## \[|$)'
+          match = re.search(pattern, content, re.DOTALL)
+
+          if match:
+              notes = match.group(1).strip()
+          else:
+              notes = "Release ${VERSION}"
+
+          # Write release notes
+          with open('release_notes.md', 'w') as f:
+              f.write(f"## disk-rescue {version}\n\n")
+              f.write(notes)
+              f.write("\n\n## Checksums\n\`\`\`\n")
+
+          print("Release notes extracted")
+          PYTHON_SCRIPT
+
+          # Append checksums
           cat release/*.sha256 >> release_notes.md
-          echo "\`\`\`" >> release_notes.md
+          echo '```' >> release_notes.md
 
+          echo "Release notes:"
           cat release_notes.md
 
       - name: Create Release
