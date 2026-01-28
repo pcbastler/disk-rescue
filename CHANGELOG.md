@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Add speed statistics to the progress bar, displaying chunks per second, sectors per second, and data transfer rate in MB/s, enhancing user feedback during recovery operations.
 - Chunk subdirectory organization to limit the number of files per directory, improving file management and access performance.
 - Gap detection and handling for non-contiguous recovery, including strategies to fill gaps with a fill byte or output specific regions.
 - Command-line options for gap handling in the `concat` command, allowing users to specify `--fill-gaps` to fill gaps or `--region` to output only a specific region when gaps exist.
