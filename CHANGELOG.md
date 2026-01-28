@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Gap detection and handling for non-contiguous recovery, including strategies to fill gaps with a fill byte or output specific regions.
+- Command-line options for gap handling in the `concat` command, allowing users to specify `--fill-gaps` to fill gaps or `--region` to output only a specific region when gaps exist.
 - User confirmation prompt for partial disk recovery operations, with a `--force` option to bypass the prompt.
 - Partition table detection for **MBR** and **GPT** with recovery-safe reading, allowing users to list and recover specific partitions by index.
 - Sector range support for partial disk recovery, allowing users to specify a start and end sector for targeted recovery operations.
