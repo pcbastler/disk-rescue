@@ -2,15 +2,16 @@
 //!
 //! Creates the final disk image with optional verification and checksumming.
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use indicatif::{ProgressBar, ProgressStyle};
 use sha2::{Sha256, Digest};
 use std::fs::{self, File};
-use std::io::{Write, Seek, SeekFrom};
+use std::io::{self, BufRead, Write, Seek, SeekFrom};
 use std::path::Path;
 use tracing::{info, warn};
 
 use crate::chunk::{ChunkReader, FailedSectorStrategy};
+use crate::chunk::reader::RecoveryRangeInfo;
 use crate::recovery::{VerifyOptions, verify_chunks};
 
 /// Options for finalization
@@ -24,6 +25,8 @@ pub struct FinalizeOptions {
     pub verify: bool,
     /// Show progress
     pub show_progress: bool,
+    /// Skip confirmation prompt for partial disk recovery
+    pub force: bool,
 }
 
 impl Default for FinalizeOptions {
@@ -33,6 +36,7 @@ impl Default for FinalizeOptions {
             sparse: false,
             verify: false,
             show_progress: true,
+            force: false,
         }
     }
 }
@@ -44,10 +48,52 @@ pub struct FinalizeResult {
     pub chunks_processed: u32,
     pub checksum: [u8; 32],
     pub verification_passed: Option<bool>,
+    /// Recovery range information (for partial disk warning)
+    pub range_info: RecoveryRangeInfo,
+}
+
+/// Ask the user for confirmation
+fn ask_confirmation(prompt: &str) -> Result<bool> {
+    print!("{} [y/N]: ", prompt);
+    io::stdout().flush()?;
+
+    let stdin = io::stdin();
+    let mut line = String::new();
+    stdin.lock().read_line(&mut line)?;
+
+    let answer = line.trim().to_lowercase();
+    Ok(answer == "y" || answer == "yes" || answer == "ja" || answer == "j")
 }
 
 /// Finalize recovery by merging chunks into a final disk image
 pub fn finalize(output_dir: &Path, output_path: &Path, options: FinalizeOptions) -> Result<FinalizeResult> {
+    // Step 0: Check for partial disk recovery
+    let reader_for_check = ChunkReader::open(output_dir)
+        .context("Failed to open recovery directory")?;
+    let range_info = reader_for_check.range_info().clone();
+    drop(reader_for_check);
+
+    if range_info.is_partial() && !options.force {
+        println!();
+        println!("WARNING: This is a PARTIAL disk recovery!");
+        println!("  Recovery range: sectors {} - {}",
+            range_info.start_sector, range_info.end_sector);
+        if let Some(device_total) = range_info.device_total_sectors {
+            println!("  Device total:   {} sectors", device_total);
+            let coverage = (range_info.range_sectors() as f64 / device_total as f64) * 100.0;
+            println!("  Coverage:       {:.1}%", coverage);
+        }
+        println!();
+        println!("The output image will NOT contain the full disk.");
+        println!("Sector addresses in the image start at 0, not at {}.", range_info.start_sector);
+        println!();
+
+        if !ask_confirmation("Continue anyway?")? {
+            bail!("Aborted by user");
+        }
+        println!();
+    }
+
     // Step 1: Optionally verify chunks
     let verification_passed = if options.verify {
         info!("Verifying chunks before finalization...");
@@ -162,6 +208,7 @@ pub fn finalize(output_dir: &Path, output_path: &Path, options: FinalizeOptions)
         chunks_processed,
         checksum,
         verification_passed,
+        range_info,
     })
 }
 
@@ -191,6 +238,17 @@ pub fn print_finalize_summary(result: &FinalizeResult, output_path: &Path) {
             println!("Verification:   PASSED");
         } else {
             println!("Verification:   FAILED (some issues detected)");
+        }
+    }
+
+    // Show partial recovery info
+    if result.range_info.is_partial() {
+        println!();
+        println!("Note: This is a PARTIAL image (sectors {}-{})",
+            result.range_info.start_sector, result.range_info.end_sector);
+        if let Some(device_total) = result.range_info.device_total_sectors {
+            let coverage = (result.range_info.range_sectors() as f64 / device_total as f64) * 100.0;
+            println!("      Coverage: {:.1}% of {} total sectors", coverage, device_total);
         }
     }
 }

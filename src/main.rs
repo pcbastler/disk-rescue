@@ -222,6 +222,10 @@ enum Commands {
         /// Verify chunks before merging
         #[arg(long)]
         verify: bool,
+
+        /// Skip confirmation prompt for partial disk recovery
+        #[arg(long, short = 'f')]
+        force: bool,
     },
 
     /// Generate HTML report with heatmap
@@ -290,6 +294,10 @@ enum Commands {
         /// Hide progress bar
         #[arg(long)]
         no_progress: bool,
+
+        /// Skip confirmation prompt for partial disk recovery
+        #[arg(long, short = 'f')]
+        force: bool,
     },
 
     /// Stream chunks to stdout for piping to compression/network/dd
@@ -317,6 +325,10 @@ enum Commands {
         /// Buffer size for output (e.g., 1M, 4K)
         #[arg(long, default_value = "1M")]
         buffer_size: String,
+
+        /// Skip warning for partial disk recovery
+        #[arg(long, short = 'f')]
+        force: bool,
     },
 
     /// Mount chunks as a FUSE filesystem (requires --features fuse)
@@ -655,6 +667,7 @@ async fn main() -> Result<()> {
             fill_byte,
             sparse,
             verify,
+            force,
         } => {
             let (output_dir, session_config) = resolve_session(directory)?;
 
@@ -667,6 +680,7 @@ async fn main() -> Result<()> {
                 sparse,
                 verify,
                 show_progress: true,
+                force,
             };
 
             let result = chunk::finalize(&output_dir, &output, options)?;
@@ -788,6 +802,7 @@ async fn main() -> Result<()> {
             fill_pattern,
             strict,
             no_progress,
+            force,
         } => {
             let (output_dir, session_config) = resolve_session(directory)?;
 
@@ -800,6 +815,7 @@ async fn main() -> Result<()> {
                 fill_pattern,
                 strict,
                 show_progress: !no_progress,
+                force,
                 ..Default::default()
             };
 
@@ -814,6 +830,7 @@ async fn main() -> Result<()> {
             strict,
             progress,
             buffer_size,
+            force,
         } => {
             let (output_dir, session_config) = resolve_session(directory)?;
 
@@ -826,6 +843,7 @@ async fn main() -> Result<()> {
                 strict,
                 show_progress: progress,
                 buffer_size,
+                force,
             };
 
             let result = chunk::stream(&output_dir, options)?;

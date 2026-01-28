@@ -1,6 +1,6 @@
 //! Stream subcommand - stream chunks to stdout for piping to compression/network/dd
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
@@ -18,6 +18,8 @@ pub struct StreamOptions {
     pub show_progress: bool,
     /// Buffer size for output (in bytes)
     pub buffer_size: usize,
+    /// Skip warning for partial disk recovery
+    pub force: bool,
 }
 
 impl Default for StreamOptions {
@@ -28,6 +30,7 @@ impl Default for StreamOptions {
             strict: false,
             show_progress: false,
             buffer_size: 1024 * 1024, // 1MB
+            force: false,
         }
     }
 }
@@ -44,6 +47,25 @@ pub struct StreamResult {
 pub fn stream(output_dir: &Path, options: StreamOptions) -> Result<StreamResult> {
     let mut reader = ChunkReader::open(output_dir)
         .context("Failed to open recovery directory")?;
+
+    // Check for partial disk recovery
+    let range_info = reader.range_info();
+    if range_info.is_partial() && !options.force {
+        eprintln!();
+        eprintln!("WARNING: This is a PARTIAL disk recovery!");
+        eprintln!("  Recovery range: sectors {} - {}",
+            range_info.start_sector, range_info.end_sector);
+        if let Some(device_total) = range_info.device_total_sectors {
+            eprintln!("  Device total:   {} sectors", device_total);
+            let coverage = (range_info.range_sectors() as f64 / device_total as f64) * 100.0;
+            eprintln!("  Coverage:       {:.1}%", coverage);
+        }
+        eprintln!();
+        eprintln!("The streamed data will NOT contain the full disk.");
+        eprintln!("Use --force to proceed anyway.");
+        eprintln!();
+        bail!("Partial disk recovery detected. Use --force to proceed.");
+    }
 
     // Set the failed sector strategy
     let strategy = if options.strict {

@@ -1,12 +1,12 @@
 //! Concat subcommand - fast sequential concatenation into a single raw image file
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use indicatif::{ProgressBar, ProgressStyle};
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{self, BufRead, BufWriter, Write};
 use std::path::Path;
 
-use super::reader::{ChunkReader, FailedSectorStrategy};
+use super::reader::{ChunkReader, FailedSectorStrategy, RecoveryRangeInfo};
 
 /// Options for the concat command
 pub struct ConcatOptions {
@@ -20,6 +20,8 @@ pub struct ConcatOptions {
     pub show_progress: bool,
     /// Buffer size for output (in bytes)
     pub buffer_size: usize,
+    /// Skip the partial recovery confirmation prompt
+    pub force: bool,
 }
 
 impl Default for ConcatOptions {
@@ -30,6 +32,7 @@ impl Default for ConcatOptions {
             strict: false,
             show_progress: true,
             buffer_size: 1024 * 1024, // 1MB
+            force: false,
         }
     }
 }
@@ -40,6 +43,21 @@ pub struct ConcatResult {
     pub chunks_processed: u32,
     pub chunks_missing: u32,
     pub sectors_filled: u64,
+    /// Recovery range information (for partial disk warning)
+    pub range_info: RecoveryRangeInfo,
+}
+
+/// Ask the user for confirmation
+fn ask_confirmation(prompt: &str) -> Result<bool> {
+    print!("{} [y/N]: ", prompt);
+    io::stdout().flush()?;
+
+    let stdin = io::stdin();
+    let mut line = String::new();
+    stdin.lock().read_line(&mut line)?;
+
+    let answer = line.trim().to_lowercase();
+    Ok(answer == "y" || answer == "yes" || answer == "ja" || answer == "j")
 }
 
 /// Concatenate all chunks into a single output file
@@ -50,6 +68,29 @@ pub fn concat(
 ) -> Result<ConcatResult> {
     let mut reader = ChunkReader::open(output_dir)
         .context("Failed to open recovery directory")?;
+
+    // Check for partial disk recovery
+    let range_info = reader.range_info().clone();
+    if range_info.is_partial() && !options.force {
+        println!();
+        println!("WARNING: This is a PARTIAL disk recovery!");
+        println!("  Recovery range: sectors {} - {}",
+            range_info.start_sector, range_info.end_sector);
+        if let Some(device_total) = range_info.device_total_sectors {
+            println!("  Device total:   {} sectors", device_total);
+            let coverage = (range_info.range_sectors() as f64 / device_total as f64) * 100.0;
+            println!("  Coverage:       {:.1}%", coverage);
+        }
+        println!();
+        println!("The output image will NOT contain the full disk.");
+        println!("Sector addresses in the image start at 0, not at {}.", range_info.start_sector);
+        println!();
+
+        if !ask_confirmation("Continue anyway?")? {
+            bail!("Aborted by user");
+        }
+        println!();
+    }
 
     // Set the failed sector strategy
     let strategy = if options.strict {
@@ -98,6 +139,7 @@ pub fn concat(
         chunks_processed: 0,
         chunks_missing: stats.missing_chunks,
         sectors_filled: stats.sectors_missing + stats.sectors_failed,
+        range_info,
     };
 
     // Process each chunk
@@ -142,6 +184,17 @@ pub fn print_concat_summary(result: &ConcatResult, output_path: &Path) {
     }
     if result.sectors_filled > 0 {
         println!("  Sectors filled: {}", result.sectors_filled);
+    }
+
+    // Show partial recovery info
+    if result.range_info.is_partial() {
+        println!();
+        println!("  Note: This is a PARTIAL image (sectors {}-{})",
+            result.range_info.start_sector, result.range_info.end_sector);
+        if let Some(device_total) = result.range_info.device_total_sectors {
+            let coverage = (result.range_info.range_sectors() as f64 / device_total as f64) * 100.0;
+            println!("         Coverage: {:.1}% of {} total sectors", coverage, device_total);
+        }
     }
 }
 

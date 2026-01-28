@@ -66,6 +66,38 @@ pub struct ChunkReaderStats {
     pub total_bytes: u64,
 }
 
+/// Information about the recovery range
+#[derive(Debug, Clone)]
+pub struct RecoveryRangeInfo {
+    /// First sector of recovery range (device-absolute)
+    pub start_sector: u64,
+    /// Last sector of recovery range (device-absolute, inclusive)
+    pub end_sector: u64,
+    /// Total sectors on the source device (if known)
+    pub device_total_sectors: Option<u64>,
+}
+
+impl RecoveryRangeInfo {
+    /// Check if this is a partial disk recovery (not the full device)
+    pub fn is_partial(&self) -> bool {
+        if self.start_sector > 0 {
+            return true;
+        }
+        if let Some(device_total) = self.device_total_sectors {
+            // end_sector is inclusive, so full disk means end_sector == device_total - 1
+            if self.end_sector < device_total.saturating_sub(1) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Number of sectors in the recovery range
+    pub fn range_sectors(&self) -> u64 {
+        self.end_sector - self.start_sector + 1
+    }
+}
+
 /// Core abstraction for reading recovered chunks
 pub struct ChunkReader {
     output_dir: PathBuf,
@@ -77,6 +109,8 @@ pub struct ChunkReader {
     total_chunks: u32,
     chunks: Vec<Option<ChunkInfo>>,
     failed_strategy: FailedSectorStrategy,
+    /// Recovery range information for partial disk detection
+    range_info: RecoveryRangeInfo,
 }
 
 impl ChunkReader {
@@ -98,6 +132,15 @@ impl ChunkReader {
             bail!("Chunks directory not found: {:?}", chunks_dir);
         }
 
+        // Extract device total sectors from stored device info
+        let device_total_sectors = state.device_info.as_ref().map(|d| d.total_sectors);
+
+        let range_info = RecoveryRangeInfo {
+            start_sector: state.start_sector,
+            end_sector: state.end_sector,
+            device_total_sectors,
+        };
+
         let mut reader = Self {
             output_dir: output_dir.to_path_buf(),
             chunks_dir,
@@ -108,6 +151,7 @@ impl ChunkReader {
             total_chunks: state.total_chunks,
             chunks: vec![None; state.total_chunks as usize],
             failed_strategy: FailedSectorStrategy::default(),
+            range_info,
         };
 
         reader.discover_chunks()?;
@@ -480,15 +524,24 @@ impl ChunkReader {
     pub fn chunks_dir(&self) -> &Path {
         &self.chunks_dir
     }
+
+    /// Get recovery range information
+    pub fn range_info(&self) -> &RecoveryRangeInfo {
+        &self.range_info
+    }
+
+    /// Check if this is a partial disk recovery
+    pub fn is_partial_recovery(&self) -> bool {
+        self.range_info.is_partial()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_fill_pattern() {
-        let reader = ChunkReader {
+    fn test_reader() -> ChunkReader {
+        ChunkReader {
             output_dir: PathBuf::new(),
             chunks_dir: PathBuf::new(),
             meta_dir: PathBuf::new(),
@@ -497,8 +550,19 @@ mod tests {
             sectors_per_chunk: 100,
             total_chunks: 10,
             chunks: vec![],
-            failed_strategy: FailedSectorStrategy::FillPattern,
-        };
+            failed_strategy: FailedSectorStrategy::FillByte(0x00),
+            range_info: RecoveryRangeInfo {
+                start_sector: 0,
+                end_sector: 999,
+                device_total_sectors: Some(1000),
+            },
+        }
+    }
+
+    #[test]
+    fn test_fill_pattern() {
+        let mut reader = test_reader();
+        reader.failed_strategy = FailedSectorStrategy::FillPattern;
 
         let mut buf = vec![0u8; 8];
         reader.fill_buffer(&mut buf);
@@ -507,20 +571,54 @@ mod tests {
 
     #[test]
     fn test_fill_byte() {
-        let reader = ChunkReader {
-            output_dir: PathBuf::new(),
-            chunks_dir: PathBuf::new(),
-            meta_dir: PathBuf::new(),
-            sector_size: 512,
-            total_sectors: 1000,
-            sectors_per_chunk: 100,
-            total_chunks: 10,
-            chunks: vec![],
-            failed_strategy: FailedSectorStrategy::FillByte(0xAA),
-        };
+        let mut reader = test_reader();
+        reader.failed_strategy = FailedSectorStrategy::FillByte(0xAA);
 
         let mut buf = vec![0u8; 4];
         reader.fill_buffer(&mut buf);
         assert_eq!(buf, vec![0xAA, 0xAA, 0xAA, 0xAA]);
+    }
+
+    #[test]
+    fn test_partial_recovery_detection() {
+        // Full disk recovery
+        let info = RecoveryRangeInfo {
+            start_sector: 0,
+            end_sector: 999,
+            device_total_sectors: Some(1000),
+        };
+        assert!(!info.is_partial());
+
+        // Partial: starts at non-zero
+        let info = RecoveryRangeInfo {
+            start_sector: 100,
+            end_sector: 999,
+            device_total_sectors: Some(1000),
+        };
+        assert!(info.is_partial());
+
+        // Partial: ends before device end
+        let info = RecoveryRangeInfo {
+            start_sector: 0,
+            end_sector: 500,
+            device_total_sectors: Some(1000),
+        };
+        assert!(info.is_partial());
+
+        // Unknown device size: assume not partial if start is 0
+        let info = RecoveryRangeInfo {
+            start_sector: 0,
+            end_sector: 999,
+            device_total_sectors: None,
+        };
+        assert!(!info.is_partial());
+
+        // Unknown device size: partial if start > 0
+        let info = RecoveryRangeInfo {
+            start_sector: 100,
+            end_sector: 999,
+            device_total_sectors: None,
+        };
+        assert!(info.is_partial());
     }
 }
