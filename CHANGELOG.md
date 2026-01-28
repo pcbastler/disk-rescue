@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Chunk subdirectory organization to limit the number of files per directory, improving file management and access performance.
 - Gap detection and handling for non-contiguous recovery, including strategies to fill gaps with a fill byte or output specific regions.
 - Command-line options for gap handling in the `concat` command, allowing users to specify `--fill-gaps` to fill gaps or `--region` to output only a specific region when gaps exist.
 - User confirmation prompt for partial disk recovery operations, with a `--force` option to bypass the prompt.
@@ -28,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Gitea Actions workflows for CI, releases, and auto-changelog
 
 ### Changed
+- Refactor `main.rs` into a modular CLI and command structure, enhancing maintainability and scalability of the codebase.
 - Update the `info` command to use the device from the session directory if no `--device` is specified, enhancing usability by reducing the need for redundant command-line arguments.
 - Update the `partitions` command to use the device from the session directory if no `--device` is specified, improving usability by reducing the need for redundant command-line arguments.
 - All session commands accept optional directory argument for easier workflow
