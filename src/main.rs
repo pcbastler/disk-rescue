@@ -256,9 +256,13 @@ enum Commands {
 
     /// List partitions on a device
     Partitions {
-        /// Device path
+        /// Recovery session directory (uses device from session if no --device given)
+        #[arg(value_name = "DIRECTORY")]
+        directory: Option<PathBuf>,
+
+        /// Device path (optional if in session directory)
         #[arg(short, long)]
-        device: PathBuf,
+        device: Option<PathBuf>,
 
         /// Read timeout in seconds
         #[arg(long, default_value = "10")]
@@ -772,20 +776,47 @@ async fn main() -> Result<()> {
             }
         }
 
-        Commands::Partitions { device, timeout, attempts } => {
-            info!("Detecting partitions on {:?}", device);
+        Commands::Partitions { directory, device, timeout, attempts } => {
+            // Determine device path: from --device or from session state
+            let device_path = if let Some(dev) = device {
+                dev
+            } else {
+                // Try to get device from session directory
+                let output_dir = match directory {
+                    Some(dir) => {
+                        if dir.is_absolute() { dir } else { std::env::current_dir()?.join(dir) }
+                    }
+                    None => std::env::current_dir()?,
+                };
 
-            let device_info = DeviceInfo::from_path(&device)
+                let state_path = output_dir.join("state.json");
+                if state_path.exists() {
+                    let state = recovery::RecoveryState::load(&state_path)
+                        .context("Failed to load session state")?;
+                    state.device_info
+                        .map(|d| d.path)
+                        .ok_or_else(|| anyhow::anyhow!(
+                            "No device info in session. Use --device to specify device path."
+                        ))?
+                } else {
+                    bail!("No --device specified and not in a session directory.\n\
+                           Use --device /path/to/device or run from a session directory.");
+                }
+            };
+
+            info!("Detecting partitions on {:?}", device_path);
+
+            let device_info = DeviceInfo::from_path(&device_path)
                 .context("Failed to get device information")?;
 
-            println!("Device: {:?}", device);
+            println!("Device: {:?}", device_path);
             println!("Size:   {:.2} GB ({} sectors)",
                 device_info.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                 device_info.total_sectors);
             println!();
 
             let mut reader = SectorReader::new(
-                &device,
+                &device_path,
                 device_info.logical_sector_size,
                 config::ReadMode::Direct.into(),
             );
