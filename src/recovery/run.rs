@@ -290,10 +290,12 @@ pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
     for chunk_id in chunks_to_process {
         progress.set_message(format!("{} - Chunk {}", pass_number, chunk_id));
 
-        // Calculate sector range for logging
-        let start_sector = chunk_id as u64 * state.sectors_per_chunk;
-        let end_sector = ((chunk_id as u64 + 1) * state.sectors_per_chunk - 1)
+        // Calculate sector range (absolute device sectors)
+        let chunk_offset = chunk_id as u64 * state.sectors_per_chunk;
+        let chunk_end_offset = ((chunk_id as u64 + 1) * state.sectors_per_chunk - 1)
             .min(state.total_sectors.saturating_sub(1));
+        let start_sector = state.start_sector + chunk_offset;
+        let end_sector = state.start_sector + chunk_end_offset;
 
         // Load existing metadata to track improvement
         let existing_meta = load_or_create_chunk_meta(chunk_id, start_sector, end_sector, &meta_dir)?;
@@ -789,10 +791,12 @@ fn process_chunk_with_merge(
     power_cycle_on_error: bool,
     throttle: &mut ThrottleController,
 ) -> Result<ChunkProcessResult> {
-    // Calculate sector range for this chunk
-    let start_sector = chunk_id as u64 * state.sectors_per_chunk;
-    let end_sector = ((chunk_id as u64 + 1) * state.sectors_per_chunk - 1)
+    // Calculate sector range for this chunk (absolute device sectors)
+    let chunk_offset = chunk_id as u64 * state.sectors_per_chunk;
+    let chunk_end_offset = ((chunk_id as u64 + 1) * state.sectors_per_chunk - 1)
         .min(state.total_sectors.saturating_sub(1));
+    let start_sector = state.start_sector + chunk_offset;
+    let end_sector = state.start_sector + chunk_end_offset;
     let sector_count = end_sector - start_sector + 1;
     let expected_bytes = sector_count * state.sector_size as u64;
 
@@ -1654,7 +1658,7 @@ mod tests {
 
     #[test]
     fn test_determine_chunks_single() {
-        let state = RecoveryState::new(1000, 512, 100);
+        let state = RecoveryState::new(1000, 512, 100, 0, 999);
         let options = RunOptions {
             output_dir: PathBuf::new(),
             pass: None,
@@ -1679,7 +1683,7 @@ mod tests {
 
     #[test]
     fn test_determine_chunks_range() {
-        let state = RecoveryState::new(1000, 512, 100);
+        let state = RecoveryState::new(1000, 512, 100, 0, 999);
         let options = RunOptions {
             output_dir: PathBuf::new(),
             pass: None,
@@ -1704,7 +1708,7 @@ mod tests {
 
     #[test]
     fn test_determine_chunks_reverse() {
-        let state = RecoveryState::new(1000, 512, 100);
+        let state = RecoveryState::new(1000, 512, 100, 0, 999);
         let options = RunOptions {
             output_dir: PathBuf::new(),
             pass: None,

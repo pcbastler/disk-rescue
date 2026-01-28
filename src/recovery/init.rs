@@ -25,6 +25,10 @@ pub struct InitOptions {
     pub sector_size: Option<u32>,
     /// Sectors per chunk
     pub sectors_per_chunk: u64,
+    /// First sector to recover (device-absolute)
+    pub start_sector: u64,
+    /// Last sector to recover (None = last sector of device)
+    pub end_sector: Option<u64>,
     /// Read mode
     pub read_mode: ReadMode,
     /// USB hub for power control
@@ -39,6 +43,10 @@ pub struct InitResult {
     pub session_id: uuid::Uuid,
     /// Device information
     pub device_info: DeviceInfo,
+    /// First sector of recovery range (device-absolute)
+    pub start_sector: u64,
+    /// Last sector of recovery range (device-absolute)
+    pub end_sector: u64,
     /// Total number of chunks
     pub total_chunks: u32,
     /// Path to state file
@@ -61,7 +69,37 @@ pub fn init_session(options: InitOptions) -> Result<InitResult> {
     // Step 3: Determine sector size
     let sector_size = options.sector_size.unwrap_or(device_info.logical_sector_size);
 
-    // Step 4: Check output directory
+    // Step 4: Validate and determine sector range
+    let start_sector = options.start_sector;
+    let end_sector = options.end_sector.unwrap_or(device_info.total_sectors.saturating_sub(1));
+
+    if start_sector >= device_info.total_sectors {
+        bail!(
+            "start_sector {} exceeds device size ({} sectors)",
+            start_sector, device_info.total_sectors
+        );
+    }
+    if end_sector >= device_info.total_sectors {
+        bail!(
+            "end_sector {} exceeds device size ({} sectors)",
+            end_sector, device_info.total_sectors
+        );
+    }
+    if end_sector < start_sector {
+        bail!(
+            "end_sector {} is before start_sector {}",
+            end_sector, start_sector
+        );
+    }
+
+    let range_sectors = end_sector - start_sector + 1;
+    info!(
+        "Recovery range: sectors {}-{} ({} sectors, {:.2} GB)",
+        start_sector, end_sector, range_sectors,
+        (range_sectors * sector_size as u64) as f64 / (1024.0 * 1024.0 * 1024.0)
+    );
+
+    // Step 5: Check output directory
     if options.output_dir.exists() {
         let state_path = options.output_dir.join("state.json");
         if state_path.exists() {
@@ -72,19 +110,21 @@ pub fn init_session(options: InitOptions) -> Result<InitResult> {
         }
     }
 
-    // Step 5: Create directory structure
+    // Step 6: Create directory structure
     info!("Creating output directory structure...");
     create_directory_structure(&options.output_dir)?;
 
-    // Step 6: Create initial state
+    // Step 7: Create initial state with sector range
     let mut state = RecoveryState::new(
-        device_info.total_sectors,
+        range_sectors,
         sector_size,
         options.sectors_per_chunk,
+        start_sector,
+        end_sector,
     );
     state.device_info = Some(device_info.clone());
 
-    // Step 6.5: Create config for this session
+    // Step 8: Create config for this session
     let config = Config {
         device: DeviceConfig {
             path: device_path.clone(),
@@ -123,22 +163,25 @@ pub fn init_session(options: InitOptions) -> Result<InitResult> {
     // Store config snapshot in state for forensic record
     state.config_snapshot = Some(config);
 
-    // Step 7: Save state
+    // Step 9: Save state
     let state_path = options.output_dir.join("state.json");
     state.save(&state_path).context("Failed to save state")?;
 
     info!("Session initialized: {}", state.session_id);
-    info!("Total sectors: {}", state.total_sectors);
+    info!("Recovery range: sectors {}-{}", state.start_sector, state.end_sector);
+    info!("Sectors in range: {}", state.total_sectors);
     info!("Sectors per chunk: {}", state.sectors_per_chunk);
     info!("Total chunks: {}", state.total_chunks);
 
-    // Step 8: Create initial chunk metadata
+    // Step 10: Create initial chunk metadata
     info!("Creating chunk metadata...");
     create_chunk_metadata(&options.output_dir, &state)?;
 
     Ok(InitResult {
         session_id: state.session_id,
         device_info,
+        start_sector: state.start_sector,
+        end_sector: state.end_sector,
         total_chunks: state.total_chunks,
         state_path,
     })
@@ -169,9 +212,14 @@ fn create_chunk_metadata(output_dir: &Path, state: &RecoveryState) -> Result<()>
     let meta_dir = output_dir.join("meta");
 
     for chunk_id in 0..state.total_chunks {
-        let start_sector = chunk_id as u64 * state.sectors_per_chunk;
-        let end_sector = ((chunk_id as u64 + 1) * state.sectors_per_chunk - 1)
+        // Calculate chunk-relative offsets first
+        let chunk_offset = chunk_id as u64 * state.sectors_per_chunk;
+        let chunk_end_offset = ((chunk_id as u64 + 1) * state.sectors_per_chunk - 1)
             .min(state.total_sectors.saturating_sub(1));
+
+        // Convert to absolute device sectors
+        let start_sector = state.start_sector + chunk_offset;
+        let end_sector = state.start_sector + chunk_end_offset;
 
         let meta = ChunkMeta::new(chunk_id, start_sector, end_sector);
 
@@ -218,6 +266,8 @@ mod tests {
             output_dir: output_dir.clone(),
             sector_size: None,
             sectors_per_chunk: 1000,
+            start_sector: 0,
+            end_sector: None,
             read_mode: ReadMode::Buffered,
             usb_hub: None,
             usb_port: None,

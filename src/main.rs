@@ -92,6 +92,14 @@ enum Commands {
         #[arg(long, default_value = "200000")]
         sectors_per_chunk: u64,
 
+        /// First sector to recover (default: 0)
+        #[arg(long)]
+        start_sector: Option<u64>,
+
+        /// Last sector to recover (default: last sector of device)
+        #[arg(long)]
+        end_sector: Option<u64>,
+
         /// Read mode: direct, buffered, direct_sync
         #[arg(long, default_value = "direct")]
         read_mode: String,
@@ -448,6 +456,8 @@ async fn main() -> Result<()> {
             output,
             sector_size,
             sectors_per_chunk,
+            start_sector,
+            end_sector,
             read_mode,
             usb_hub,
             usb_port,
@@ -467,6 +477,8 @@ async fn main() -> Result<()> {
                 output_dir: output.clone(),
                 sector_size,
                 sectors_per_chunk,
+                start_sector: start_sector.unwrap_or(0),
+                end_sector,
                 read_mode,
                 usb_hub,
                 usb_port,
@@ -480,11 +492,16 @@ async fn main() -> Result<()> {
             println!("Session ID:     {}", result.session_id);
             println!("Device:         {:?}", result.device_info.path);
             println!("Device type:    {:?}", result.device_info.device_type);
-            println!("Total size:     {} bytes ({:.2} GB)",
+            println!("Device size:    {} bytes ({:.2} GB)",
                 result.device_info.total_bytes,
                 result.device_info.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0));
             println!("Sector size:    {} bytes", result.device_info.logical_sector_size);
-            println!("Total sectors:  {}", result.device_info.total_sectors);
+            println!("Recovery range: sectors {}-{} ({} sectors)",
+                result.start_sector, result.end_sector,
+                result.end_sector - result.start_sector + 1);
+            println!("Range size:     {:.2} GB",
+                ((result.end_sector - result.start_sector + 1) * result.device_info.logical_sector_size as u64) as f64
+                / (1024.0 * 1024.0 * 1024.0));
             println!("Total chunks:   {}", result.total_chunks);
             println!("Output dir:     {:?}", output);
             println!();

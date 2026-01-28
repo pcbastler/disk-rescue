@@ -540,8 +540,8 @@ mod tests {
         fs::create_dir_all(output_dir.join("meta")).unwrap();
         fs::create_dir_all(output_dir.join("logs")).unwrap();
 
-        // Create recovery state
-        let mut state = RecoveryState::new(10, SECTOR_SIZE as u32, 10);
+        // Create recovery state (10 sectors, starting at sector 0)
+        let mut state = RecoveryState::new(10, SECTOR_SIZE as u32, 10, 0, 9);
         state.device_info = Some(crate::device::DeviceInfo {
             path: device_path.clone(),
             model: Some("Test Device".to_string()),

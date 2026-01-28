@@ -16,10 +16,15 @@ pub struct RecoveryState {
     pub session_id: Uuid,
     pub device_info: Option<DeviceInfo>,
     pub config_snapshot: Option<Config>,
+    /// Number of sectors in the recovery range
     pub total_sectors: u64,
     pub sector_size: u32,
     pub sectors_per_chunk: u64,
     pub total_chunks: u32,
+    /// First sector of recovery range (device-absolute)
+    pub start_sector: u64,
+    /// Last sector of recovery range (device-absolute, inclusive)
+    pub end_sector: u64,
     pub current_pass: u8,
     pub current_chunk: Option<u32>,
     pub started_at: DateTime<Utc>,
@@ -27,8 +32,14 @@ pub struct RecoveryState {
 }
 
 impl RecoveryState {
-    /// Create new recovery state
-    pub fn new(total_sectors: u64, sector_size: u32, sectors_per_chunk: u64) -> Self {
+    /// Create new recovery state with sector range
+    pub fn new(
+        total_sectors: u64,
+        sector_size: u32,
+        sectors_per_chunk: u64,
+        start_sector: u64,
+        end_sector: u64,
+    ) -> Self {
         let total_chunks = ((total_sectors + sectors_per_chunk - 1) / sectors_per_chunk) as u32;
         let now = Utc::now();
 
@@ -41,6 +52,8 @@ impl RecoveryState {
             sector_size,
             sectors_per_chunk,
             total_chunks,
+            start_sector,
+            end_sector,
             current_pass: 1,
             current_chunk: None,
             started_at: now,
