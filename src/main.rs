@@ -1,6 +1,6 @@
 //! Disk Rescue - CLI Entry Point
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use tracing::{info, warn, Level};
@@ -17,12 +17,12 @@ mod progress;
 mod util;
 
 use chunk::{ConcatOptions, MountOptions, StreamOptions};
-use config::Config;
+use config::{Config, load_session_config};
 use device::DeviceInfo;
 use recovery::{
     InitOptions, RunOptions, VerifyOptions, init_session, run_recovery, print_run_summary,
     get_status, print_status, print_status_json, get_chunk_list, print_chunk_list,
-    verify_chunks, print_verify_summary,
+    verify_chunks, print_verify_summary, load_session,
 };
 use report::{
     generate_report, write_html_report, write_json_report, write_text_report,
@@ -111,6 +111,10 @@ enum Commands {
 
     /// Start or resume recovery
     Run {
+        /// Recovery session directory (default: current directory)
+        #[arg(value_name = "DIRECTORY")]
+        directory: Option<PathBuf>,
+
         /// Run specific pass only (1-4)
         #[arg(long)]
         pass: Option<u8>,
@@ -144,12 +148,22 @@ enum Commands {
         continue_on_error: bool,
 
         /// Fill byte for unreadable sectors (hex, e.g., 0x00 or 0xDE)
-        #[arg(long, default_value = "0x00")]
-        fill_byte: String,
+        /// Overrides config.toml setting
+        #[arg(long)]
+        fill_byte: Option<String>,
+
+        /// Read mode: direct, buffered, direct_sync
+        /// Overrides config.toml setting
+        #[arg(long)]
+        read_mode: Option<String>,
     },
 
     /// Show current progress and statistics
     Status {
+        /// Recovery session directory (default: current directory)
+        #[arg(value_name = "DIRECTORY")]
+        directory: Option<PathBuf>,
+
         /// Output as JSON
         #[arg(long)]
         json: bool,
@@ -161,6 +175,10 @@ enum Commands {
 
     /// Verify chunk integrity
     Verify {
+        /// Recovery session directory (default: current directory)
+        #[arg(value_name = "DIRECTORY")]
+        directory: Option<PathBuf>,
+
         /// Verify specific chunk only
         #[arg(long)]
         chunk: Option<u32>,
@@ -172,13 +190,17 @@ enum Commands {
 
     /// Merge chunks into final disk image
     Finalize {
+        /// Recovery session directory (default: current directory)
+        #[arg(value_name = "DIRECTORY")]
+        directory: Option<PathBuf>,
+
         /// Output image path
         #[arg(short, long, default_value = "image.raw")]
         output: PathBuf,
 
         /// Fill byte for bad sectors (hex, e.g., 0x00)
-        #[arg(long, default_value = "0x00")]
-        fill_byte: String,
+        #[arg(long)]
+        fill_byte: Option<String>,
 
         /// Create sparse file
         #[arg(long)]
@@ -191,6 +213,10 @@ enum Commands {
 
     /// Generate HTML report with heatmap
     Report {
+        /// Recovery session directory (default: current directory)
+        #[arg(value_name = "DIRECTORY")]
+        directory: Option<PathBuf>,
+
         /// Output HTML file
         #[arg(short, long)]
         output: Option<PathBuf>,
@@ -213,13 +239,17 @@ enum Commands {
 
     /// Concatenate chunks into a single raw image file
     Concat {
+        /// Recovery session directory (default: current directory)
+        #[arg(value_name = "DIRECTORY")]
+        directory: Option<PathBuf>,
+
         /// Output image path
         #[arg(short, long, default_value = "image.raw")]
         output: PathBuf,
 
         /// Fill byte for failed/missing sectors (hex, e.g., 0x00)
-        #[arg(long, default_value = "0x00")]
-        fill_byte: String,
+        #[arg(long)]
+        fill_byte: Option<String>,
 
         /// Fill with 0xDEADBEEF pattern instead of fill byte
         #[arg(long)]
@@ -236,9 +266,13 @@ enum Commands {
 
     /// Stream chunks to stdout for piping to compression/network/dd
     Stream {
+        /// Recovery session directory (default: current directory)
+        #[arg(value_name = "DIRECTORY")]
+        directory: Option<PathBuf>,
+
         /// Fill byte for failed/missing sectors (hex, e.g., 0x00)
-        #[arg(long, default_value = "0x00")]
-        fill_byte: String,
+        #[arg(long)]
+        fill_byte: Option<String>,
 
         /// Fill with 0xDEADBEEF pattern instead of fill byte
         #[arg(long)]
@@ -259,13 +293,17 @@ enum Commands {
 
     /// Mount chunks as a FUSE filesystem (requires --features fuse)
     Mount {
+        /// Recovery session directory (default: current directory)
+        #[arg(value_name = "DIRECTORY")]
+        directory: Option<PathBuf>,
+
         /// Mount point directory (required)
         #[arg(short, long)]
         mountpoint: PathBuf,
 
         /// Fill byte for failed/missing sectors (hex, e.g., 0x00)
-        #[arg(long, default_value = "0x00")]
-        fill_byte: String,
+        #[arg(long)]
+        fill_byte: Option<String>,
 
         /// Fill with 0xDEADBEEF pattern instead of fill byte
         #[arg(long)]
@@ -309,6 +347,67 @@ fn parse_buffer_size(s: &str) -> Result<usize> {
         Ok(n * 1024 * 1024 * 1024)
     } else {
         s.parse::<usize>().context("Invalid buffer size")
+    }
+}
+
+/// Resolve the session directory and load config
+/// Returns (output_dir, optional_config)
+fn resolve_session(directory: Option<PathBuf>) -> Result<(PathBuf, Option<Config>)> {
+    let output_dir = match directory {
+        Some(dir) => {
+            if dir.is_absolute() {
+                dir
+            } else {
+                std::env::current_dir()?.join(dir)
+            }
+        }
+        None => std::env::current_dir()?,
+    };
+
+    // Check if this is a valid session directory
+    let state_path = output_dir.join("state.json");
+    if !state_path.exists() {
+        bail!(
+            "Not a recovery session directory: {:?}\n\
+             No state.json found. Did you run 'disk-rescue init' first?",
+            output_dir
+        );
+    }
+
+    // Try to load session config
+    let session_config = load_session_config(&output_dir)?;
+
+    if session_config.is_some() {
+        info!("Loaded configuration from {:?}", output_dir.join("config.toml"));
+    }
+
+    Ok((output_dir, session_config))
+}
+
+/// Get fill byte from CLI argument or config, with default fallback
+fn get_fill_byte(cli_arg: Option<&str>, config: Option<&Config>) -> Result<u8> {
+    if let Some(fill_str) = cli_arg {
+        parse_fill_byte(fill_str)
+    } else if let Some(cfg) = config {
+        Ok(cfg.output.bad_sector_fill)
+    } else {
+        Ok(0x00)
+    }
+}
+
+/// Get read mode from CLI argument or config, with default fallback
+fn get_read_mode(cli_arg: Option<&str>, config: Option<&Config>) -> config::ReadMode {
+    if let Some(mode_str) = cli_arg {
+        match mode_str.to_lowercase().as_str() {
+            "direct" => config::ReadMode::Direct,
+            "buffered" => config::ReadMode::Buffered,
+            "direct_sync" => config::ReadMode::DirectSync,
+            _ => config::ReadMode::Direct,
+        }
+    } else if let Some(cfg) = config {
+        cfg.device.read_mode
+    } else {
+        config::ReadMode::Direct
     }
 }
 
@@ -393,6 +492,7 @@ async fn main() -> Result<()> {
         }
 
         Commands::Run {
+            directory,
             pass,
             chunk,
             from_chunk,
@@ -402,35 +502,27 @@ async fn main() -> Result<()> {
             no_power_cycle: _,
             continue_on_error: _,
             fill_byte,
+            read_mode,
         } => {
-            info!("Starting recovery");
+            // Resolve session directory and load config
+            let (output_dir, session_config) = resolve_session(directory)?;
 
-            // Parse fill byte from hex string (e.g., "0x00" or "0xDE")
-            let fill_byte_value = if fill_byte.starts_with("0x") || fill_byte.starts_with("0X") {
-                u8::from_str_radix(&fill_byte[2..], 16)
-                    .unwrap_or_else(|_| {
-                        warn!("Invalid fill byte '{}', using 0x00", fill_byte);
-                        0x00
-                    })
-            } else {
-                fill_byte.parse::<u8>().unwrap_or_else(|_| {
-                    warn!("Invalid fill byte '{}', using 0x00", fill_byte);
-                    0x00
-                })
-            };
+            info!("Starting recovery in {:?}", output_dir);
 
-            let output_dir = std::env::current_dir()?;
+            // Get settings from CLI or config
+            let fill_byte_value = get_fill_byte(fill_byte.as_deref(), session_config.as_ref())?;
+            let read_mode_value = get_read_mode(read_mode.as_deref(), session_config.as_ref());
 
             let options = RunOptions {
                 output_dir,
                 pass,
-                pass_config: None, // Use default pass configs
+                pass_config: None, // Use passes from config or defaults
                 chunk,
                 from_chunk,
                 to_chunk,
                 reverse,
                 dry_run,
-                read_mode: config::ReadMode::Buffered, // TODO: make configurable
+                read_mode: read_mode_value,
                 skip_complete: true, // Always resume by default
                 merge_strategy: recovery::MergeStrategy::KeepBest,
                 fill_byte: fill_byte_value,
@@ -440,8 +532,8 @@ async fn main() -> Result<()> {
             print_run_summary(&result);
         }
 
-        Commands::Status { json, chunks: show_chunks } => {
-            let output_dir = std::env::current_dir()?;
+        Commands::Status { directory, json, chunks: show_chunks } => {
+            let (output_dir, _config) = resolve_session(directory)?;
 
             if show_chunks {
                 let chunk_list = get_chunk_list(&output_dir)?;
@@ -456,10 +548,10 @@ async fn main() -> Result<()> {
             }
         }
 
-        Commands::Verify { chunk, fix } => {
-            info!("Verifying chunks");
+        Commands::Verify { directory, chunk, fix } => {
+            let (output_dir, _config) = resolve_session(directory)?;
 
-            let output_dir = std::env::current_dir()?;
+            info!("Verifying chunks in {:?}", output_dir);
 
             let options = VerifyOptions {
                 chunk,
@@ -472,15 +564,17 @@ async fn main() -> Result<()> {
         }
 
         Commands::Finalize {
+            directory,
             output,
             fill_byte,
             sparse,
             verify,
         } => {
-            info!("Finalizing recovery");
+            let (output_dir, session_config) = resolve_session(directory)?;
 
-            let fill_byte = parse_fill_byte(&fill_byte)?;
-            let output_dir = std::env::current_dir()?;
+            info!("Finalizing recovery in {:?}", output_dir);
+
+            let fill_byte = get_fill_byte(fill_byte.as_deref(), session_config.as_ref())?;
 
             let options = chunk::FinalizeOptions {
                 fill_byte,
@@ -494,13 +588,14 @@ async fn main() -> Result<()> {
         }
 
         Commands::Report {
+            directory,
             output,
             format,
             include_timeline,
         } => {
-            info!("Generating report");
+            let (output_dir, _config) = resolve_session(directory)?;
 
-            let output_dir = std::env::current_dir()?;
+            info!("Generating report for {:?}", output_dir);
 
             let report_format = match format.to_lowercase().as_str() {
                 "json" => ReportFormat::Json,
@@ -570,16 +665,18 @@ async fn main() -> Result<()> {
         }
 
         Commands::Concat {
+            directory,
             output,
             fill_byte,
             fill_pattern,
             strict,
             no_progress,
         } => {
-            info!("Concatenating chunks");
+            let (output_dir, session_config) = resolve_session(directory)?;
 
-            let fill_byte = parse_fill_byte(&fill_byte)?;
-            let output_dir = std::env::current_dir()?;
+            info!("Concatenating chunks from {:?}", output_dir);
+
+            let fill_byte = get_fill_byte(fill_byte.as_deref(), session_config.as_ref())?;
 
             let options = ConcatOptions {
                 fill_byte,
@@ -594,15 +691,17 @@ async fn main() -> Result<()> {
         }
 
         Commands::Stream {
+            directory,
             fill_byte,
             fill_pattern,
             strict,
             progress,
             buffer_size,
         } => {
-            let fill_byte = parse_fill_byte(&fill_byte)?;
+            let (output_dir, session_config) = resolve_session(directory)?;
+
+            let fill_byte = get_fill_byte(fill_byte.as_deref(), session_config.as_ref())?;
             let buffer_size = parse_buffer_size(&buffer_size)?;
-            let output_dir = std::env::current_dir()?;
 
             let options = StreamOptions {
                 fill_byte,
@@ -622,6 +721,7 @@ async fn main() -> Result<()> {
         }
 
         Commands::Mount {
+            directory,
             mountpoint,
             fill_byte,
             fill_pattern,
@@ -629,10 +729,11 @@ async fn main() -> Result<()> {
             foreground,
             cache_size_mb,
         } => {
-            info!("Mounting FUSE filesystem");
+            let (output_dir, session_config) = resolve_session(directory)?;
 
-            let fill_byte = parse_fill_byte(&fill_byte)?;
-            let output_dir = std::env::current_dir()?;
+            info!("Mounting FUSE filesystem for {:?}", output_dir);
+
+            let fill_byte = get_fill_byte(fill_byte.as_deref(), session_config.as_ref())?;
 
             let options = MountOptions {
                 fill_byte,
