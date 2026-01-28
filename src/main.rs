@@ -389,7 +389,7 @@ async fn main() -> Result<()> {
         }
 
         Commands::Run {
-            pass: _,
+            pass,
             chunk,
             from_chunk,
             to_chunk,
@@ -404,6 +404,8 @@ async fn main() -> Result<()> {
 
             let options = RunOptions {
                 output_dir,
+                pass,
+                pass_config: None, // Use default pass configs
                 chunk,
                 from_chunk,
                 to_chunk,
@@ -411,6 +413,7 @@ async fn main() -> Result<()> {
                 dry_run,
                 read_mode: config::ReadMode::Buffered, // TODO: make configurable
                 skip_complete: true, // Always resume by default
+                merge_strategy: recovery::MergeStrategy::KeepBest,
             };
 
             let result = run_recovery(options)?;

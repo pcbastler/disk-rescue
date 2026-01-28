@@ -10,6 +10,8 @@ mod init;
 mod run;
 mod status;
 mod verify;
+mod multipass;
+mod variants;
 
 pub use orchestrator::*;
 pub use pass::*;
@@ -19,3 +21,5 @@ pub use init::*;
 pub use run::*;
 pub use status::*;
 pub use verify::*;
+pub use multipass::*;
+pub use variants::*;

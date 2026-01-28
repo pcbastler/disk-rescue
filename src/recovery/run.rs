@@ -1,11 +1,13 @@
 //! Core recovery execution
 //!
 //! Reads sectors from the source device and writes chunk files.
+//! Supports multi-pass recovery with additive-only updates.
 
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use indicatif::{ProgressBar, ProgressStyle};
 use sha2::{Sha256, Digest};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -13,15 +15,24 @@ use std::time::Instant;
 use tracing::{debug, error, info, warn};
 
 use crate::chunk::{ChunkMeta, ChunkStatus};
-use crate::config::ReadMode;
+use crate::config::{PassConfig, ReadMode};
 use crate::device::SectorReader;
 use crate::logging::{ForensicEvent, ForensicLogger, SessionOutcome};
-use crate::recovery::{load_session, RecoveryState, RecoveryStats};
+use crate::recovery::{
+    load_session, RecoveryState, RecoveryStats,
+    PassHistory, PassRun, ChunkSelector, MergeStrategy,
+    default_passes, merge_chunk_data, merge_chunk_meta,
+    load_or_create_chunk_meta, save_chunk_meta,
+};
 
 /// Options for running recovery
 pub struct RunOptions {
     /// Output directory (containing state.json)
     pub output_dir: PathBuf,
+    /// Specific pass to run (None = auto-select next)
+    pub pass: Option<u8>,
+    /// Custom pass configuration
+    pub pass_config: Option<PassConfig>,
     /// Specific chunk to process (None = all pending)
     pub chunk: Option<u32>,
     /// Start from this chunk
@@ -36,19 +47,29 @@ pub struct RunOptions {
     pub read_mode: ReadMode,
     /// Skip already complete chunks (resume mode)
     pub skip_complete: bool,
+    /// Merge strategy for chunk data
+    pub merge_strategy: MergeStrategy,
 }
 
 /// Result of a recovery run
 #[derive(Debug)]
 pub struct RunResult {
+    /// Pass number that was run
+    pub pass_number: u8,
+    /// Pass name
+    pub pass_name: String,
     pub chunks_processed: u32,
     pub chunks_complete: u32,
     pub chunks_partial: u32,
     pub chunks_failed: u32,
+    /// Chunks improved (went from worse to better status)
+    pub chunks_improved: u32,
     pub sectors_read: u64,
     pub sectors_failed: u64,
     pub bytes_written: u64,
     pub duration: std::time::Duration,
+    /// Per-chunk status after this run
+    pub chunk_results: HashMap<u32, ChunkStatus>,
 }
 
 /// Run the recovery process
@@ -59,6 +80,37 @@ pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
 
     info!("Resuming session: {}", state.session_id);
     info!("Device: {:?}", state.device_info.as_ref().map(|d| &d.path));
+
+    // Load or create pass history
+    let history_path = options.output_dir.join("pass_history.json");
+    let mut pass_history = PassHistory::load_or_create(&history_path)
+        .context("Failed to load pass history")?;
+
+    // Determine which pass to run
+    let passes = default_passes();
+    let (pass_number, pass_config) = if let Some(pass_num) = options.pass {
+        // Explicit pass number
+        let config = if let Some(ref custom) = options.pass_config {
+            custom.clone()
+        } else if pass_num as usize <= passes.len() {
+            passes[pass_num as usize - 1].clone()
+        } else {
+            passes.last().unwrap().clone()
+        };
+        (pass_num, config)
+    } else {
+        // Auto-select next pass
+        let next = pass_history.next_pass_number();
+        let config = if next as usize <= passes.len() {
+            passes[next as usize - 1].clone()
+        } else {
+            // Beyond defined passes, use aggressive config
+            passes[2].clone() // "Aggressive" pass
+        };
+        (next, config)
+    };
+
+    info!("Running pass {}: {}", pass_number, pass_config.name);
 
     // Set up forensic logging
     let logs_dir = options.output_dir.join("logs");
@@ -77,6 +129,14 @@ pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
         })?;
     }
 
+    // Log pass start
+    logger.log(ForensicEvent::PassStart {
+        pass_number,
+        pass_name: pass_config.name.clone(),
+        chunks_to_process: 0, // Will update below
+        timestamp: Utc::now(),
+    })?;
+
     // Get device path from state
     let device_path = state
         .device_info
@@ -88,11 +148,18 @@ pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
     let mut reader = SectorReader::new(&device_path, state.sector_size, options.read_mode);
     reader.open().context("Failed to open device")?;
 
-    // Determine which chunks to process
-    let chunks_to_process = determine_chunks(&state, &options)?;
+    // Determine which chunks to process based on pass config
+    let chunks_to_process = determine_chunks_for_pass(&state, &options, &pass_config)?;
 
     if chunks_to_process.is_empty() {
-        info!("No chunks to process");
+        info!("No chunks to process for pass {}", pass_number);
+
+        // Log pass end
+        logger.log(ForensicEvent::PassEnd {
+            pass_number,
+            chunks_processed: 0,
+            timestamp: Utc::now(),
+        })?;
 
         // Log session end
         logger.log(ForensicEvent::SessionEnd {
@@ -104,50 +171,63 @@ pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
         logger.flush()?;
 
         return Ok(RunResult {
+            pass_number,
+            pass_name: pass_config.name,
             chunks_processed: 0,
             chunks_complete: 0,
             chunks_partial: 0,
             chunks_failed: 0,
+            chunks_improved: 0,
             sectors_read: 0,
             sectors_failed: 0,
             bytes_written: 0,
             duration: std::time::Duration::ZERO,
+            chunk_results: HashMap::new(),
         });
     }
 
-    info!("Processing {} chunks", chunks_to_process.len());
+    info!("Processing {} chunks in pass {}", chunks_to_process.len(), pass_number);
 
     // Set up progress bar
     let progress = ProgressBar::new(chunks_to_process.len() as u64);
     progress.set_style(
         ProgressStyle::default_bar()
-            .template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} chunks ({eta})")
+            .template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} chunks ({eta}) Pass {msg}")
             .unwrap()
             .progress_chars("#>-"),
     );
+    progress.set_message(format!("{}", pass_number));
 
     let start_time = Instant::now();
     let mut result = RunResult {
+        pass_number,
+        pass_name: pass_config.name.clone(),
         chunks_processed: 0,
         chunks_complete: 0,
         chunks_partial: 0,
         chunks_failed: 0,
+        chunks_improved: 0,
         sectors_read: 0,
         sectors_failed: 0,
         bytes_written: 0,
         duration: std::time::Duration::ZERO,
+        chunk_results: HashMap::new(),
     };
 
     let chunks_dir = options.output_dir.join("chunks");
     let meta_dir = options.output_dir.join("meta");
 
     for chunk_id in chunks_to_process {
-        progress.set_message(format!("Chunk {}", chunk_id));
+        progress.set_message(format!("{} - Chunk {}", pass_number, chunk_id));
 
         // Calculate sector range for logging
         let start_sector = chunk_id as u64 * state.sectors_per_chunk;
         let end_sector = ((chunk_id as u64 + 1) * state.sectors_per_chunk - 1)
             .min(state.total_sectors.saturating_sub(1));
+
+        // Load existing metadata to track improvement
+        let existing_meta = load_or_create_chunk_meta(chunk_id, start_sector, end_sector, &meta_dir)?;
+        let previous_status = existing_meta.status;
 
         // Log chunk start
         logger.log(ForensicEvent::ChunkStart {
@@ -159,7 +239,7 @@ pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
 
         let chunk_start_time = Instant::now();
 
-        match process_chunk(
+        match process_chunk_with_merge(
             chunk_id,
             &state,
             &mut reader,
@@ -167,12 +247,25 @@ pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
             &meta_dir,
             options.dry_run,
             &mut logger,
+            pass_number,
+            options.merge_strategy,
+            &existing_meta,
         ) {
             Ok(chunk_result) => {
                 result.chunks_processed += 1;
                 result.sectors_read += chunk_result.sectors_read;
                 result.sectors_failed += chunk_result.sectors_failed;
                 result.bytes_written += chunk_result.bytes_written;
+                result.chunk_results.insert(chunk_id, chunk_result.status);
+
+                // Track improvements
+                if is_status_improved(previous_status, chunk_result.status) {
+                    result.chunks_improved += 1;
+                    info!(
+                        "Chunk {} improved: {:?} -> {:?}",
+                        chunk_id, previous_status, chunk_result.status
+                    );
+                }
 
                 // Log chunk complete
                 logger.log(ForensicEvent::ChunkComplete {
@@ -192,6 +285,7 @@ pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
             }
             Err(e) => {
                 error!("Failed to process chunk {}: {}", chunk_id, e);
+                result.chunk_results.insert(chunk_id, ChunkStatus::Failed);
 
                 // Log chunk complete with failed status
                 logger.log(ForensicEvent::ChunkComplete {
@@ -213,6 +307,36 @@ pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
     progress.finish_with_message("Complete");
 
     result.duration = start_time.elapsed();
+
+    // Log pass end
+    logger.log(ForensicEvent::PassEnd {
+        pass_number,
+        chunks_processed: result.chunks_processed,
+        timestamp: Utc::now(),
+    })?;
+
+    // Record pass in history
+    let pass_run = PassRun {
+        pass_number,
+        pass_name: pass_config.name.clone(),
+        config: pass_config,
+        started_at: Utc::now() - chrono::Duration::milliseconds(result.duration.as_millis() as i64),
+        completed_at: Utc::now(),
+        duration_ms: result.duration.as_millis() as u64,
+        chunks_processed: result.chunks_processed,
+        chunks_completed: result.chunks_complete,
+        sectors_recovered: result.sectors_read,
+        sectors_failed: result.sectors_failed,
+        power_cycles: 0,
+        chunk_results: result.chunk_results.clone(),
+    };
+    pass_history.record_run(pass_run);
+    pass_history.save(&history_path)?;
+
+    info!(
+        "Pass {} complete: {} processed, {} complete, {} improved",
+        pass_number, result.chunks_processed, result.chunks_complete, result.chunks_improved
+    );
 
     // Determine session outcome
     let outcome = if result.chunks_failed == 0 && result.chunks_partial == 0 {
@@ -243,6 +367,17 @@ pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
     Ok(result)
 }
 
+/// Check if status improved
+fn is_status_improved(old: ChunkStatus, new: ChunkStatus) -> bool {
+    match old {
+        ChunkStatus::Complete => false,
+        ChunkStatus::Partial => new == ChunkStatus::Complete,
+        ChunkStatus::Failed => new == ChunkStatus::Complete || new == ChunkStatus::Partial,
+        ChunkStatus::Pending => new == ChunkStatus::Complete || new == ChunkStatus::Partial,
+        ChunkStatus::InProgress => new == ChunkStatus::Complete || new == ChunkStatus::Partial,
+    }
+}
+
 /// Result of processing a single chunk
 struct ChunkProcessResult {
     status: ChunkStatus,
@@ -252,8 +387,8 @@ struct ChunkProcessResult {
     checksum: Option<String>,
 }
 
-/// Process a single chunk
-fn process_chunk(
+/// Process a single chunk with merge support (additive-only updates)
+fn process_chunk_with_merge(
     chunk_id: u32,
     state: &RecoveryState,
     reader: &mut SectorReader,
@@ -261,6 +396,9 @@ fn process_chunk(
     meta_dir: &Path,
     dry_run: bool,
     logger: &mut ForensicLogger,
+    pass_number: u8,
+    merge_strategy: MergeStrategy,
+    existing_meta: &ChunkMeta,
 ) -> Result<ChunkProcessResult> {
     // Calculate sector range for this chunk
     let start_sector = chunk_id as u64 * state.sectors_per_chunk;
@@ -352,11 +490,26 @@ fn process_chunk(
             true
         };
 
-        if should_write && actual_bytes > 0 {
+            // Use merge strategy to combine with existing data
+        let merge_result = merge_chunk_data(
+            chunk_id,
+            &chunk_path,
+            &data,
+            sectors_read,
+            state.sector_size,
+            merge_strategy,
+        )?;
+
+        let final_data = merge_result.data;
+        let final_sectors_ok = merge_result.sectors_ok;
+        let final_bytes = final_data.len() as u64;
+        let final_is_complete = final_bytes == expected_bytes;
+
+        if should_write || matches!(merge_result.source, crate::recovery::MergeSource::Merged) {
             let mut file = File::create(&chunk_path)
                 .with_context(|| format!("Failed to create chunk file: {:?}", chunk_path))?;
 
-            file.write_all(&data)
+            file.write_all(&final_data)
                 .with_context(|| format!("Failed to write chunk file: {:?}", chunk_path))?;
 
             file.sync_all()
@@ -367,14 +520,19 @@ fn process_chunk(
                 .map(|m| m.len())
                 .unwrap_or(0);
 
-            if written_size != actual_bytes {
+            if written_size != final_bytes {
                 warn!(
                     "Chunk {}: write verification failed - wrote {} but file is {} bytes",
-                    chunk_id, actual_bytes, written_size
+                    chunk_id, final_bytes, written_size
                 );
             }
 
             bytes_written = written_size;
+
+            debug!(
+                "Chunk {}: merged data ({:?}), {} bytes",
+                chunk_id, merge_result.source, bytes_written
+            );
         } else {
             // Keep existing file
             bytes_written = fs::metadata(&chunk_path)
@@ -383,40 +541,48 @@ fn process_chunk(
             debug!("Chunk {}: keeping existing file ({} bytes)", chunk_id, bytes_written);
         }
 
-        // Determine final status based on actual written bytes
-        let final_sectors_ok = bytes_written / state.sector_size as u64;
-        let final_is_complete = bytes_written == expected_bytes;
-
-        // Update metadata
-        let mut meta = ChunkMeta::new(chunk_id, start_sector, end_sector);
-        meta.status = if final_is_complete {
+        // Create new metadata for this read attempt
+        let mut new_meta = ChunkMeta::new(chunk_id, start_sector, end_sector);
+        new_meta.status = if final_is_complete {
             ChunkStatus::Complete
-        } else if bytes_written > 0 {
+        } else if final_bytes > 0 {
             ChunkStatus::Partial
         } else {
             ChunkStatus::Failed
         };
-        meta.total_attempts += 1;
-        meta.updated_at = chrono::Utc::now();
-        meta.sectors_ok = final_sectors_ok;
+        new_meta.sectors_ok = final_sectors_ok;
+        new_meta.read_times_ms.push(read_duration_ms);
+        new_meta.completed_in_pass = if new_meta.status == ChunkStatus::Complete {
+            Some(pass_number)
+        } else {
+            None
+        };
 
         // Track which sectors failed (simplified - just mark the missing range)
         if !final_is_complete && final_sectors_ok < sector_count {
             let first_failed = start_sector + final_sectors_ok;
             for sector in first_failed..=end_sector {
-                meta.sectors_failed.push(sector);
+                new_meta.sectors_failed.push(sector);
             }
         }
 
-        if meta.status == ChunkStatus::Complete {
-            meta.completed_at = Some(chrono::Utc::now());
+        // Merge with existing metadata (additive - keeps best information)
+        let merged_meta = merge_chunk_meta(existing_meta, &new_meta);
+
+        // Compute checksum for complete chunks
+        if merged_meta.status == ChunkStatus::Complete {
+            let mut hasher = Sha256::new();
+            hasher.update(&final_data);
+            let hash: [u8; 32] = hasher.finalize().into();
+            let mut final_meta = merged_meta.clone();
+            final_meta.checksum = Some(hash);
+            final_meta.completed_at = Some(chrono::Utc::now());
+            save_chunk_meta(&final_meta, meta_dir)?;
+            status = final_meta.status;
+        } else {
+            save_chunk_meta(&merged_meta, meta_dir)?;
+            status = merged_meta.status;
         }
-
-        let meta_path = meta_dir.join(format!("{:06}.json", chunk_id));
-        let meta_content = serde_json::to_string_pretty(&meta)?;
-        fs::write(&meta_path, meta_content)?;
-
-        status = meta.status;
 
         debug!(
             "Chunk {} processed: {} bytes written, status={:?}",
@@ -443,7 +609,81 @@ fn process_chunk(
     })
 }
 
-/// Determine which chunks to process based on options
+/// Determine which chunks to process based on pass configuration
+fn determine_chunks_for_pass(
+    state: &RecoveryState,
+    options: &RunOptions,
+    pass_config: &PassConfig,
+) -> Result<Vec<u32>> {
+    // Create selector from pass config
+    let mut selector = ChunkSelector::from_config(pass_config);
+
+    // Override with explicit options if provided
+    if options.chunk.is_some() || options.from_chunk.is_some() || options.to_chunk.is_some() {
+        selector.from_chunk = options.from_chunk;
+        selector.to_chunk = options.to_chunk;
+    }
+    if options.reverse {
+        selector.reverse = true;
+    }
+
+    // Handle specific chunk option
+    if let Some(chunk_id) = options.chunk {
+        if chunk_id >= state.total_chunks {
+            bail!("Chunk {} does not exist (max: {})", chunk_id, state.total_chunks - 1);
+        }
+        return Ok(vec![chunk_id]);
+    }
+
+    let meta_dir = options.output_dir.join("meta");
+    let chunks_dir = options.output_dir.join("chunks");
+
+    // Use selector to get chunks
+    let mut chunks = selector.select_chunks(state.total_chunks, &meta_dir)?;
+
+    // Additional filtering based on options
+    if options.skip_complete {
+        let original_count = chunks.len();
+
+        chunks.retain(|&chunk_id| {
+            let meta_path = meta_dir.join(format!("{:06}.json", chunk_id));
+            if let Ok(content) = fs::read_to_string(&meta_path) {
+                if let Ok(meta) = serde_json::from_str::<ChunkMeta>(&content) {
+                    if meta.status == ChunkStatus::Complete {
+                        // Verify actual file size
+                        let expected_sectors = meta.end_sector - meta.start_sector + 1;
+                        let expected_bytes = expected_sectors * state.sector_size as u64;
+                        let chunk_filename = format!(
+                            "{:06}_{:011}-{:011}.bin",
+                            chunk_id, meta.start_sector, meta.end_sector
+                        );
+                        let chunk_path = chunks_dir.join(&chunk_filename);
+
+                        if let Ok(file_meta) = fs::metadata(&chunk_path) {
+                            if file_meta.len() == expected_bytes {
+                                return false;
+                            }
+                            warn!(
+                                "Chunk {} marked complete but file size mismatch ({} vs {} expected)",
+                                chunk_id, file_meta.len(), expected_bytes
+                            );
+                        }
+                    }
+                }
+            }
+            true
+        });
+
+        let skipped = original_count - chunks.len();
+        if skipped > 0 {
+            info!("Skipping {} already complete chunks", skipped);
+        }
+    }
+
+    Ok(chunks)
+}
+
+/// Determine which chunks to process based on options (legacy)
 fn determine_chunks(state: &RecoveryState, options: &RunOptions) -> Result<Vec<u32>> {
     let mut chunks: Vec<u32>;
 
@@ -530,13 +770,14 @@ fn determine_chunks(state: &RecoveryState, options: &RunOptions) -> Result<Vec<u
 /// Print a summary of the recovery run
 pub fn print_run_summary(result: &RunResult) {
     println!();
-    println!("Recovery run complete!");
-    println!("======================");
+    println!("Pass {} ({}) complete!", result.pass_number, result.pass_name);
+    println!("================================");
     println!("Duration:         {:?}", result.duration);
     println!("Chunks processed: {}", result.chunks_processed);
     println!("  Complete:       {}", result.chunks_complete);
     println!("  Partial:        {}", result.chunks_partial);
     println!("  Failed:         {}", result.chunks_failed);
+    println!("  Improved:       {}", result.chunks_improved);
     println!("Sectors read:     {}", result.sectors_read);
     println!("Sectors failed:   {}", result.sectors_failed);
     println!("Bytes written:    {} ({:.2} MB)",
@@ -560,6 +801,8 @@ mod tests {
         let state = RecoveryState::new(1000, 512, 100);
         let options = RunOptions {
             output_dir: PathBuf::new(),
+            pass: None,
+            pass_config: None,
             chunk: Some(5),
             from_chunk: None,
             to_chunk: None,
@@ -567,6 +810,7 @@ mod tests {
             dry_run: false,
             read_mode: ReadMode::Buffered,
             skip_complete: false,
+            merge_strategy: MergeStrategy::KeepBest,
         };
 
         let chunks = determine_chunks(&state, &options).unwrap();
@@ -578,6 +822,8 @@ mod tests {
         let state = RecoveryState::new(1000, 512, 100);
         let options = RunOptions {
             output_dir: PathBuf::new(),
+            pass: None,
+            pass_config: None,
             chunk: None,
             from_chunk: Some(2),
             to_chunk: Some(5),
@@ -585,6 +831,7 @@ mod tests {
             dry_run: false,
             read_mode: ReadMode::Buffered,
             skip_complete: false,
+            merge_strategy: MergeStrategy::KeepBest,
         };
 
         let chunks = determine_chunks(&state, &options).unwrap();
@@ -596,6 +843,8 @@ mod tests {
         let state = RecoveryState::new(1000, 512, 100);
         let options = RunOptions {
             output_dir: PathBuf::new(),
+            pass: None,
+            pass_config: None,
             chunk: None,
             from_chunk: Some(2),
             to_chunk: Some(5),
@@ -603,6 +852,7 @@ mod tests {
             dry_run: false,
             read_mode: ReadMode::Buffered,
             skip_complete: false,
+            merge_strategy: MergeStrategy::KeepBest,
         };
 
         let chunks = determine_chunks(&state, &options).unwrap();
