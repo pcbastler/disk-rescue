@@ -62,13 +62,13 @@ jobs:
           COMMITS=$(cat /tmp/commits.txt)
           DIFF_STAT=$(cat /tmp/diff_stat.txt)
           DIFF_DETAIL=$(cat /tmp/diff_detail.txt)
-          CURRENT_CHANGELOG=$(head -100 CHANGELOG.md)
+          CURRENT_CHANGELOG=$(head -150 CHANGELOG.md)
 
           PROMPT="You are a changelog generator for disk-rescue, a Rust-based sector recovery tool for failing storage devices.
 
-          TASK: Analyze the git changes and generate changelog entries for the [Unreleased] section.
+          TASK: Analyze the git changes and generate NEW changelog entries that are NOT already in the changelog.
 
-          CURRENT CHANGELOG STYLE (first 100 lines for reference):
+          EXISTING CHANGELOG (check for duplicates!):
           ${CURRENT_CHANGELOG}
 
           RECENT COMMITS:
@@ -79,6 +79,12 @@ jobs:
 
           DETAILED CHANGES (truncated):
           ${DIFF_DETAIL}
+
+          CRITICAL - AVOID DUPLICATES:
+          - Read the EXISTING CHANGELOG above carefully
+          - Do NOT add entries for features/fixes already listed
+          - If a commit improves an existing feature, do NOT add a new entry
+          - Only add entries for genuinely NEW functionality not yet documented
 
           INSTRUCTIONS:
           1. Generate human-readable changelog entries (NOT copy-paste of commit messages)
@@ -107,6 +113,7 @@ jobs:
           RULES:
           - Only include sections that have entries
           - If changes are purely internal (CI/CD, tests, minor docs) with no user impact, return exactly: NO_CHANGES
+          - If all changes are already documented in the existing changelog, return exactly: NO_CHANGES
           - Each entry starts with \"- \"
           - Use **bold** sparingly for key terms
           - Match the existing changelog style
