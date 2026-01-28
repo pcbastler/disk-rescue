@@ -49,6 +49,8 @@ pub struct RunOptions {
     pub skip_complete: bool,
     /// Merge strategy for chunk data
     pub merge_strategy: MergeStrategy,
+    /// Fill byte for unreadable sectors (default: 0x00)
+    pub fill_byte: u8,
 }
 
 /// Result of a recovery run
@@ -250,6 +252,7 @@ pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
             pass_number,
             options.merge_strategy,
             &existing_meta,
+            options.fill_byte,
         ) {
             Ok(chunk_result) => {
                 result.chunks_processed += 1;
@@ -399,6 +402,7 @@ fn process_chunk_with_merge(
     pass_number: u8,
     merge_strategy: MergeStrategy,
     existing_meta: &ChunkMeta,
+    fill_byte: u8,
 ) -> Result<ChunkProcessResult> {
     // Calculate sector range for this chunk
     let start_sector = chunk_id as u64 * state.sectors_per_chunk;
@@ -456,12 +460,26 @@ fn process_chunk_with_merge(
     let sectors_read = actual_bytes / state.sector_size as u64;
     let sectors_failed = if is_complete { 0 } else { sector_count - sectors_read };
 
-    if !is_complete {
+    // Pad incomplete data to full chunk size with fill bytes
+    // This ensures all chunks have consistent size
+    let padded_data = if !is_complete && actual_bytes > 0 {
         warn!(
-            "Chunk {}: got {} bytes, expected {} bytes ({} sectors missing)",
-            chunk_id, actual_bytes, expected_bytes, sectors_failed
+            "Chunk {}: got {} bytes, expected {} bytes ({} sectors missing) - padding with 0x{:02X}",
+            chunk_id, actual_bytes, expected_bytes, sectors_failed, fill_byte
         );
-    }
+        let mut padded = data;
+        padded.resize(expected_bytes as usize, fill_byte);
+        padded
+    } else if !is_complete && actual_bytes == 0 {
+        warn!(
+            "Chunk {}: no data read, creating {} byte chunk filled with 0x{:02X}",
+            chunk_id, expected_bytes, fill_byte
+        );
+        vec![fill_byte; expected_bytes as usize]
+    } else {
+        data
+    };
+    let data = padded_data; // Shadow original data with padded version
 
     let bytes_written;
     let status;
@@ -811,6 +829,7 @@ mod tests {
             read_mode: ReadMode::Buffered,
             skip_complete: false,
             merge_strategy: MergeStrategy::KeepBest,
+            fill_byte: 0x00,
         };
 
         let chunks = determine_chunks(&state, &options).unwrap();
@@ -832,6 +851,7 @@ mod tests {
             read_mode: ReadMode::Buffered,
             skip_complete: false,
             merge_strategy: MergeStrategy::KeepBest,
+            fill_byte: 0x00,
         };
 
         let chunks = determine_chunks(&state, &options).unwrap();
@@ -853,6 +873,7 @@ mod tests {
             read_mode: ReadMode::Buffered,
             skip_complete: false,
             merge_strategy: MergeStrategy::KeepBest,
+            fill_byte: 0x00,
         };
 
         let chunks = determine_chunks(&state, &options).unwrap();

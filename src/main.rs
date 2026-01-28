@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
-use tracing::{info, Level};
+use tracing::{info, warn, Level};
 use tracing_subscriber::FmtSubscriber;
 
 mod config;
@@ -142,6 +142,10 @@ enum Commands {
         /// Continue on fatal errors
         #[arg(long)]
         continue_on_error: bool,
+
+        /// Fill byte for unreadable sectors (hex, e.g., 0x00 or 0xDE)
+        #[arg(long, default_value = "0x00")]
+        fill_byte: String,
     },
 
     /// Show current progress and statistics
@@ -397,8 +401,23 @@ async fn main() -> Result<()> {
             dry_run,
             no_power_cycle: _,
             continue_on_error: _,
+            fill_byte,
         } => {
             info!("Starting recovery");
+
+            // Parse fill byte from hex string (e.g., "0x00" or "0xDE")
+            let fill_byte_value = if fill_byte.starts_with("0x") || fill_byte.starts_with("0X") {
+                u8::from_str_radix(&fill_byte[2..], 16)
+                    .unwrap_or_else(|_| {
+                        warn!("Invalid fill byte '{}', using 0x00", fill_byte);
+                        0x00
+                    })
+            } else {
+                fill_byte.parse::<u8>().unwrap_or_else(|_| {
+                    warn!("Invalid fill byte '{}', using 0x00", fill_byte);
+                    0x00
+                })
+            };
 
             let output_dir = std::env::current_dir()?;
 
@@ -414,6 +433,7 @@ async fn main() -> Result<()> {
                 read_mode: config::ReadMode::Buffered, // TODO: make configurable
                 skip_complete: true, // Always resume by default
                 merge_strategy: recovery::MergeStrategy::KeepBest,
+                fill_byte: fill_byte_value,
             };
 
             let result = run_recovery(options)?;
