@@ -15,8 +15,14 @@ Thumbs.db
 
 # Recovery output (don't commit actual recovery data)
 /recovery/
+/recovery_*/
 *.raw
 *.bin
+
+# Test artifacts
+test_disk.img
+test123
+123
 
 # Logs
 *.log
