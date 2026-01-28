@@ -199,6 +199,8 @@ pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
             result.chunks_processed,
             result.sectors_read,
             result.bytes_written,
+            result.chunks_partial,
+            result.chunks_failed,
         );
         progress.set_message(msg);
 
@@ -446,7 +448,7 @@ fn format_speed(bytes_per_sec: f64) -> String {
     }
 }
 
-/// Format progress message with speeds
+/// Format progress message with speeds and status counts
 fn format_progress_message(
     pass_number: u8,
     chunk_id: u32,
@@ -454,6 +456,8 @@ fn format_progress_message(
     chunks_done: u32,
     sectors_read: u64,
     bytes_written: u64,
+    chunks_partial: u32,
+    chunks_failed: u32,
 ) -> String {
     if elapsed_secs < 0.1 || chunks_done == 0 {
         return format!("Pass {} - Chunk {}", pass_number, chunk_id);
@@ -463,11 +467,19 @@ fn format_progress_message(
     let sectors_per_sec = sectors_read as f64 / elapsed_secs;
     let bytes_per_sec = bytes_written as f64 / elapsed_secs;
 
+    // Build status string only if there are issues
+    let status = if chunks_partial > 0 || chunks_failed > 0 {
+        format!(" | partial:{} failed:{}", chunks_partial, chunks_failed)
+    } else {
+        String::new()
+    };
+
     format!(
-        "{:.1} ch/s | {:.0} sec/s | {} | Pass {} - Chunk {}",
+        "{:.1} ch/s | {:.0} sec/s | {}{} | Pass {} #{}",
         chunks_per_sec,
         sectors_per_sec,
         format_speed(bytes_per_sec),
+        status,
         pass_number,
         chunk_id
     )
