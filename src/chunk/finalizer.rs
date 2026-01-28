@@ -1,13 +1,12 @@
 //! Chunk finalization - merging chunks into final image
 //!
-//! Creates the final disk image with optional verification, checksumming,
-//! and cleanup.
+//! Creates the final disk image with optional verification and checksumming.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use indicatif::{ProgressBar, ProgressStyle};
 use sha2::{Sha256, Digest};
 use std::fs::{self, File};
-use std::io::{Read, Write, Seek, SeekFrom};
+use std::io::{Write, Seek, SeekFrom};
 use std::path::Path;
 use tracing::{info, warn};
 
@@ -23,8 +22,6 @@ pub struct FinalizeOptions {
     pub sparse: bool,
     /// Verify chunks before merging
     pub verify: bool,
-    /// Keep chunks after successful finalization
-    pub keep_chunks: bool,
     /// Show progress
     pub show_progress: bool,
 }
@@ -35,7 +32,6 @@ impl Default for FinalizeOptions {
             fill_byte: 0x00,
             sparse: false,
             verify: false,
-            keep_chunks: true,
             show_progress: true,
         }
     }
@@ -48,7 +44,6 @@ pub struct FinalizeResult {
     pub chunks_processed: u32,
     pub checksum: [u8; 32],
     pub verification_passed: Option<bool>,
-    pub chunks_removed: bool,
 }
 
 /// Finalize recovery by merging chunks into a final disk image
@@ -162,21 +157,11 @@ pub fn finalize(output_dir: &Path, output_path: &Path, options: FinalizeOptions)
     fs::write(&checksum_path, checksum_content)?;
     info!("Checksum written to {:?}", checksum_path);
 
-    // Step 7: Optionally remove chunks
-    let chunks_removed = if !options.keep_chunks {
-        info!("Removing chunk files...");
-        remove_chunks(output_dir)?;
-        true
-    } else {
-        false
-    };
-
     Ok(FinalizeResult {
         bytes_written,
         chunks_processed,
         checksum,
         verification_passed,
-        chunks_removed,
     })
 }
 
@@ -187,24 +172,6 @@ fn is_all_zeros(data: &[u8]) -> bool {
     data.chunks(CHUNK_SIZE).all(|chunk| {
         chunk.iter().all(|&b| b == 0)
     })
-}
-
-/// Remove chunk files and metadata
-fn remove_chunks(output_dir: &Path) -> Result<()> {
-    let chunks_dir = output_dir.join("chunks");
-    let meta_dir = output_dir.join("meta");
-
-    if chunks_dir.exists() {
-        fs::remove_dir_all(&chunks_dir)
-            .context("Failed to remove chunks directory")?;
-    }
-
-    if meta_dir.exists() {
-        fs::remove_dir_all(&meta_dir)
-            .context("Failed to remove meta directory")?;
-    }
-
-    Ok(())
 }
 
 /// Print finalization summary
@@ -225,10 +192,6 @@ pub fn print_finalize_summary(result: &FinalizeResult, output_path: &Path) {
         } else {
             println!("Verification:   FAILED (some issues detected)");
         }
-    }
-
-    if result.chunks_removed {
-        println!("Chunks:         Removed");
     }
 }
 

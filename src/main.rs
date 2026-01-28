@@ -183,10 +183,6 @@ enum Commands {
         /// Verify chunks before merging
         #[arg(long)]
         verify: bool,
-
-        /// Keep chunks after merge
-        #[arg(long)]
-        keep_chunks: bool,
     },
 
     /// Generate HTML report with heatmap
@@ -447,7 +443,6 @@ async fn main() -> Result<()> {
             fill_byte,
             sparse,
             verify,
-            keep_chunks,
         } => {
             info!("Finalizing recovery");
 
@@ -458,7 +453,6 @@ async fn main() -> Result<()> {
                 fill_byte,
                 sparse,
                 verify,
-                keep_chunks,
                 show_progress: true,
             };
 
