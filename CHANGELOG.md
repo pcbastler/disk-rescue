@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Add 2D chunk map visualization to the `status` command, allowing users to view a graphical representation of chunk recovery status, enhancing the ability to quickly assess recovery progress and identify damaged regions.
 - Show counts of partial and failed chunks in the progress bar, providing users with more detailed feedback on the recovery process status.
 - Add speed statistics to the progress bar, displaying chunks per second, sectors per second, and data transfer rate in MB/s, enhancing user feedback during recovery operations.
 - Chunk subdirectory organization to limit the number of files per directory, improving file management and access performance.
