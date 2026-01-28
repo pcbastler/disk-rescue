@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Show counts of partial and failed chunks in the progress bar, providing users with more detailed feedback on the recovery process status.
 - Add speed statistics to the progress bar, displaying chunks per second, sectors per second, and data transfer rate in MB/s, enhancing user feedback during recovery operations.
 - Chunk subdirectory organization to limit the number of files per directory, improving file management and access performance.
 - Gap detection and handling for non-contiguous recovery, including strategies to fill gaps with a fill byte or output specific regions.
