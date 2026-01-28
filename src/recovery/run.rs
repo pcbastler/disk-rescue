@@ -29,6 +29,7 @@ use crate::recovery::chunk_processor::{
 use crate::recovery::chunk_selection::{
     SelectionOptions, select_chunks_for_pass,
 };
+use crate::recovery::status::print_chunk_map_live;
 
 /// Options for running recovery
 pub struct RunOptions {
@@ -62,6 +63,8 @@ pub struct RunOptions {
     pub recovery_config: RecoveryConfig,
     /// Power cycling configuration (optional)
     pub power_config: Option<PowerConfig>,
+    /// Show live 2D chunk map during recovery
+    pub show_map: bool,
 }
 
 /// Result of a recovery run
@@ -190,19 +193,44 @@ pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
         chunk_results: HashMap::new(),
     };
 
+    // Animation frame counter for map mode
+    let mut animation_frame: usize = 0;
+
     // Main processing loop
     for chunk_id in chunks_to_process {
-        let msg = format_progress_message(
-            pass_number,
-            chunk_id,
-            start_time.elapsed().as_secs_f64(),
-            result.chunks_processed,
-            result.sectors_read,
-            result.bytes_written,
-            result.chunks_partial,
-            result.chunks_failed,
-        );
-        progress.set_message(msg);
+        // Update display based on mode
+        if options.show_map {
+            let live_progress = crate::recovery::status::LiveProgress {
+                chunks_processed: result.chunks_processed,
+                chunks_complete: result.chunks_complete,
+                chunks_partial: result.chunks_partial,
+                chunks_failed: result.chunks_failed,
+                sectors_read: result.sectors_read,
+                bytes_written: result.bytes_written,
+                elapsed_secs: start_time.elapsed().as_secs_f64(),
+            };
+            if let Err(e) = print_chunk_map_live(
+                &options.output_dir,
+                Some(chunk_id),
+                animation_frame,
+                &live_progress,
+            ) {
+                warn!("Failed to update map display: {}", e);
+            }
+            animation_frame = animation_frame.wrapping_add(1);
+        } else {
+            let msg = format_progress_message(
+                pass_number,
+                chunk_id,
+                start_time.elapsed().as_secs_f64(),
+                result.chunks_processed,
+                result.sectors_read,
+                result.bytes_written,
+                result.chunks_partial,
+                result.chunks_failed,
+            );
+            progress.set_message(msg);
+        }
 
         // Calculate sector range for metadata loading
         let chunk_offset = chunk_id as u64 * state.sectors_per_chunk;
@@ -280,10 +308,27 @@ pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
             }
         }
 
-        progress.inc(1);
+        if !options.show_map {
+            progress.inc(1);
+        }
     }
 
-    progress.finish_with_message("Complete");
+    if options.show_map {
+        // Final map update
+        let live_progress = crate::recovery::status::LiveProgress {
+            chunks_processed: result.chunks_processed,
+            chunks_complete: result.chunks_complete,
+            chunks_partial: result.chunks_partial,
+            chunks_failed: result.chunks_failed,
+            sectors_read: result.sectors_read,
+            bytes_written: result.bytes_written,
+            elapsed_secs: start_time.elapsed().as_secs_f64(),
+        };
+        let _ = print_chunk_map_live(&options.output_dir, None, 0, &live_progress);
+        println!("\n{}Recovery complete!{}", "\x1b[32m", "\x1b[0m");
+    } else {
+        progress.finish_with_message("Complete");
+    }
     result.duration = start_time.elapsed();
 
     // Finalize and log results

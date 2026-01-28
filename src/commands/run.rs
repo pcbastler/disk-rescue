@@ -19,6 +19,7 @@ pub fn execute(
     _continue_on_error: bool,
     fill_byte: Option<String>,
     read_mode: Option<String>,
+    show_map: bool,
 ) -> Result<()> {
     let session = load_session(directory)?;
 
@@ -59,6 +60,7 @@ pub fn execute(
         timing: timing_config,
         recovery_config,
         power_config,
+        show_map,
     };
 
     let result = run_recovery(options)?;

@@ -142,6 +142,10 @@ pub enum Commands {
         /// Read mode: direct, buffered, direct_sync
         #[arg(long)]
         read_mode: Option<String>,
+
+        /// Show live 2D chunk map during recovery
+        #[arg(long)]
+        map: bool,
     },
 
     /// Show current progress and statistics

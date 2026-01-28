@@ -58,6 +58,7 @@ pub async fn execute(command: Commands) -> Result<()> {
             continue_on_error,
             fill_byte,
             read_mode,
+            map,
         } => run::execute(
             directory,
             pass,
@@ -70,6 +71,7 @@ pub async fn execute(command: Commands) -> Result<()> {
             continue_on_error,
             fill_byte,
             read_mode,
+            map,
         ),
 
         Commands::Status { directory, json, chunks, map } => {

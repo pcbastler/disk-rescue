@@ -574,6 +574,130 @@ fn print_damaged_regions(chunk_data: &[ChunkInfo], cols: usize, chunks_per_cell:
     }
 }
 
+/// Live progress stats for map display
+pub struct LiveProgress {
+    pub chunks_processed: u32,
+    pub chunks_complete: u32,
+    pub chunks_partial: u32,
+    pub chunks_failed: u32,
+    pub sectors_read: u64,
+    pub bytes_written: u64,
+    pub elapsed_secs: f64,
+}
+
+/// Print 2D chunk map with live updates during recovery
+///
+/// This version clears the screen and shows the current processing chunk
+/// with a rotating animation symbol.
+pub fn print_chunk_map_live(
+    output_dir: &Path,
+    current_chunk: Option<u32>,
+    animation_frame: usize,
+    progress: &LiveProgress,
+) -> Result<()> {
+    let state_path = output_dir.join("state.json");
+    let state = RecoveryState::load(&state_path)
+        .context("Failed to load recovery state")?;
+
+    let meta_dir = output_dir.join("meta");
+    let chunk_data = load_chunk_data(&meta_dir, state.total_chunks, state.sectors_per_chunk)?;
+
+    // Get terminal size
+    let (term_width, term_height) = get_terminal_size();
+
+    // Reserve space for header, legend, and stats (more compact for live view)
+    let map_width = (term_width - 8).max(20);
+    let map_height = (term_height - 12).max(5);
+
+    // Calculate scaling
+    let total_chunks = state.total_chunks as usize;
+    let (cols, rows, chunks_per_cell) = calculate_map_dimensions(total_chunks, map_width, map_height);
+
+    // Clear screen and move cursor to top
+    print!("\x1b[2J\x1b[H");
+
+    // Print header
+    let device_path = state.device_info.as_ref()
+        .map(|d| d.path.to_string_lossy().to_string())
+        .unwrap_or_else(|| "Unknown".to_string());
+
+    println!("{}Chunk Map{} - {} | {} chunks (1:{} scale)",
+        CYAN, RESET, device_path, total_chunks, chunks_per_cell);
+
+    // Print speed stats
+    let speed_str = if progress.elapsed_secs > 0.1 {
+        let chunks_per_sec = progress.chunks_processed as f64 / progress.elapsed_secs;
+        let bytes_per_sec = progress.bytes_written as f64 / progress.elapsed_secs;
+        let speed = format_byte_speed(bytes_per_sec);
+        format!("{:.1} ch/s | {}", chunks_per_sec, speed)
+    } else {
+        "starting...".to_string()
+    };
+    println!("{}", speed_str);
+    println!("{}", "─".repeat(cols.min(term_width - 2)));
+
+    // Print map rows
+    for row in 0..rows {
+        for col in 0..cols {
+            let start_chunk = (row * cols + col) * chunks_per_cell;
+            let end_chunk = (start_chunk + chunks_per_cell).min(total_chunks);
+
+            if start_chunk >= total_chunks {
+                print!(" ");
+                continue;
+            }
+
+            // Check if current chunk is in this cell
+            let is_current = current_chunk.map_or(false, |c| {
+                let c = c as usize;
+                c >= start_chunk && c < end_chunk
+            });
+
+            if is_current {
+                // Show rotating processing symbol
+                let sym = SYM_PROCESSING[animation_frame % 4];
+                print!("{}{}{}", CYAN, sym, RESET);
+            } else {
+                // Aggregate chunks for this cell
+                let cell_info = aggregate_chunks(&chunk_data, start_chunk, end_chunk);
+                let (symbol, color) = get_cell_display(&cell_info);
+                print!("{}{}{}", color, symbol, RESET);
+            }
+        }
+        println!();
+    }
+
+    // Print compact stats line
+    println!("{}", "─".repeat(cols.min(term_width - 2)));
+    println!(
+        "{}●{} {}  {}○{} {}  {}◉{} {}  {}◉{} {}  | Processing: {}",
+        GREEN, RESET, progress.chunks_complete,
+        GRAY, RESET, state.total_chunks - progress.chunks_processed - progress.chunks_complete,
+        ORANGE, RESET, progress.chunks_partial,
+        RED, RESET, progress.chunks_failed,
+        current_chunk.map_or("--".to_string(), |c| format!("#{}", c))
+    );
+
+    // Flush stdout
+    use std::io::Write;
+    std::io::stdout().flush().ok();
+
+    Ok(())
+}
+
+/// Format bytes per second with adaptive units
+fn format_byte_speed(bytes_per_sec: f64) -> String {
+    if bytes_per_sec >= 1_000_000_000.0 {
+        format!("{:.1} GB/s", bytes_per_sec / 1_000_000_000.0)
+    } else if bytes_per_sec >= 1_000_000.0 {
+        format!("{:.1} MB/s", bytes_per_sec / 1_000_000.0)
+    } else if bytes_per_sec >= 1_000.0 {
+        format!("{:.1} KB/s", bytes_per_sec / 1_000.0)
+    } else {
+        format!("{:.0} B/s", bytes_per_sec)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
