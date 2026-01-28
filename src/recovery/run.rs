@@ -174,23 +174,35 @@ fn process_chunk(
     let end_sector = ((chunk_id as u64 + 1) * state.sectors_per_chunk - 1)
         .min(state.total_sectors.saturating_sub(1));
     let sector_count = end_sector - start_sector + 1;
+    let expected_bytes = sector_count * state.sector_size as u64;
 
     debug!(
-        "Processing chunk {}: sectors {}-{} ({} sectors)",
-        chunk_id, start_sector, end_sector, sector_count
+        "Processing chunk {}: sectors {}-{} ({} sectors, {} bytes expected)",
+        chunk_id, start_sector, end_sector, sector_count, expected_bytes
     );
 
     // Read sectors
     let data = reader.read_sectors_sync(start_sector, sector_count)?;
 
-    let sectors_read = sector_count;
-    let sectors_failed = 0u64; // TODO: track individual sector failures
+    // Check if we got the expected amount of data
+    let actual_bytes = data.len() as u64;
+    let is_complete = actual_bytes == expected_bytes;
+    let sectors_read = actual_bytes / state.sector_size as u64;
+    let sectors_failed = if is_complete { 0 } else { sector_count - sectors_read };
+
+    if !is_complete {
+        warn!(
+            "Chunk {}: got {} bytes, expected {} bytes ({} sectors missing)",
+            chunk_id, actual_bytes, expected_bytes, sectors_failed
+        );
+    }
+
     let bytes_written;
     let status;
 
     if dry_run {
         bytes_written = 0;
-        status = ChunkStatus::Complete;
+        status = if is_complete { ChunkStatus::Complete } else { ChunkStatus::Partial };
         debug!("Dry run: would write {} bytes for chunk {}", data.len(), chunk_id);
     } else {
         // Write chunk file
@@ -200,29 +212,74 @@ fn process_chunk(
         );
         let chunk_path = chunks_dir.join(&chunk_filename);
 
-        let mut file = File::create(&chunk_path)
-            .with_context(|| format!("Failed to create chunk file: {:?}", chunk_path))?;
+        // Only write if we have complete data, or if no file exists yet
+        let should_write = if chunk_path.exists() {
+            // Check existing file size
+            let existing_size = fs::metadata(&chunk_path)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            // Only overwrite if new data is larger or complete
+            actual_bytes > existing_size || is_complete
+        } else {
+            true
+        };
 
-        file.write_all(&data)
-            .with_context(|| format!("Failed to write chunk file: {:?}", chunk_path))?;
+        if should_write && actual_bytes > 0 {
+            let mut file = File::create(&chunk_path)
+                .with_context(|| format!("Failed to create chunk file: {:?}", chunk_path))?;
 
-        file.sync_all()
-            .with_context(|| "Failed to sync chunk file")?;
+            file.write_all(&data)
+                .with_context(|| format!("Failed to write chunk file: {:?}", chunk_path))?;
 
-        bytes_written = data.len() as u64;
+            file.sync_all()
+                .with_context(|| "Failed to sync chunk file")?;
+
+            // Verify written size
+            let written_size = fs::metadata(&chunk_path)
+                .map(|m| m.len())
+                .unwrap_or(0);
+
+            if written_size != actual_bytes {
+                warn!(
+                    "Chunk {}: write verification failed - wrote {} but file is {} bytes",
+                    chunk_id, actual_bytes, written_size
+                );
+            }
+
+            bytes_written = written_size;
+        } else {
+            // Keep existing file
+            bytes_written = fs::metadata(&chunk_path)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            debug!("Chunk {}: keeping existing file ({} bytes)", chunk_id, bytes_written);
+        }
+
+        // Determine final status based on actual written bytes
+        let final_sectors_ok = bytes_written / state.sector_size as u64;
+        let final_is_complete = bytes_written == expected_bytes;
 
         // Update metadata
         let mut meta = ChunkMeta::new(chunk_id, start_sector, end_sector);
-        meta.status = if sectors_failed == 0 {
+        meta.status = if final_is_complete {
             ChunkStatus::Complete
-        } else if sectors_failed < sector_count {
+        } else if bytes_written > 0 {
             ChunkStatus::Partial
         } else {
             ChunkStatus::Failed
         };
         meta.total_attempts += 1;
         meta.updated_at = chrono::Utc::now();
-        meta.sectors_ok = sector_count - sectors_failed;
+        meta.sectors_ok = final_sectors_ok;
+
+        // Track which sectors failed (simplified - just mark the missing range)
+        if !final_is_complete && final_sectors_ok < sector_count {
+            let first_failed = start_sector + final_sectors_ok;
+            for sector in first_failed..=end_sector {
+                meta.sectors_failed.push(sector);
+            }
+        }
+
         if meta.status == ChunkStatus::Complete {
             meta.completed_at = Some(chrono::Utc::now());
         }
@@ -234,7 +291,7 @@ fn process_chunk(
         status = meta.status;
 
         debug!(
-            "Chunk {} complete: {} bytes, status={:?}",
+            "Chunk {} processed: {} bytes written, status={:?}",
             chunk_id, bytes_written, status
         );
     }
@@ -277,14 +334,40 @@ fn determine_chunks(state: &RecoveryState, options: &RunOptions) -> Result<Vec<u
     // Filter out complete chunks if skip_complete is enabled
     if options.skip_complete {
         let meta_dir = options.output_dir.join("meta");
+        let chunks_dir = options.output_dir.join("chunks");
         let original_count = chunks.len();
 
         chunks.retain(|&chunk_id| {
             let meta_path = meta_dir.join(format!("{:06}.json", chunk_id));
             if let Ok(content) = fs::read_to_string(&meta_path) {
                 if let Ok(meta) = serde_json::from_str::<ChunkMeta>(&content) {
-                    // Skip if complete
-                    return meta.status != ChunkStatus::Complete;
+                    // Only skip if status is complete AND file size matches expected
+                    if meta.status == ChunkStatus::Complete {
+                        // Verify actual file size
+                        let expected_sectors = meta.end_sector - meta.start_sector + 1;
+                        let expected_bytes = expected_sectors * state.sector_size as u64;
+                        let chunk_filename = format!(
+                            "{:06}_{:011}-{:011}.bin",
+                            chunk_id, meta.start_sector, meta.end_sector
+                        );
+                        let chunk_path = chunks_dir.join(&chunk_filename);
+
+                        if let Ok(file_meta) = fs::metadata(&chunk_path) {
+                            if file_meta.len() == expected_bytes {
+                                // File size matches, skip this chunk
+                                return false;
+                            } else {
+                                // File size mismatch - need to retry
+                                warn!(
+                                    "Chunk {} marked complete but file size mismatch ({} vs {} expected) - will retry",
+                                    chunk_id, file_meta.len(), expected_bytes
+                                );
+                                return true;
+                            }
+                        }
+                    }
+                    // Not complete, keep for processing
+                    return true;
                 }
             }
             // Keep chunk if we can't read metadata (assume pending)
