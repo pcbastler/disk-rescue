@@ -10,10 +10,10 @@ use tracing::info;
 use crate::chunk::ChunkMeta;
 use crate::config::{
     Config, DeviceConfig, OutputConfig, PowerConfig, TimingConfig,
-    RecoveryConfig, LoggingConfig, ReadMode,
+    RecoveryConfig, LoggingConfig, ReadMode, save_config,
 };
 use crate::device::DeviceInfo;
-use crate::recovery::RecoveryState;
+use crate::recovery::{RecoveryState, default_passes};
 
 /// Options for initializing a recovery session
 pub struct InitOptions {
@@ -84,7 +84,7 @@ pub fn init_session(options: InitOptions) -> Result<InitResult> {
     );
     state.device_info = Some(device_info.clone());
 
-    // Step 6.5: Create config snapshot for forensic logging
+    // Step 6.5: Create config for this session
     let config = Config {
         device: DeviceConfig {
             path: device_path.clone(),
@@ -111,8 +111,16 @@ pub fn init_session(options: InitOptions) -> Result<InitResult> {
         timing: TimingConfig::default(),
         recovery: RecoveryConfig::default(),
         logging: LoggingConfig::default(),
-        passes: vec![],
+        passes: default_passes(),
     };
+
+    // Save config.toml to recovery directory
+    let config_path = options.output_dir.join("config.toml");
+    save_config(&config, &config_path)
+        .context("Failed to save session config")?;
+    info!("Created config file: {:?}", config_path);
+
+    // Store config snapshot in state for forensic record
     state.config_snapshot = Some(config);
 
     // Step 7: Save state

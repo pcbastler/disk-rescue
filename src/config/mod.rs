@@ -7,5 +7,5 @@ mod loader;
 mod defaults;
 
 pub use types::*;
-pub use loader::load_config;
+pub use loader::{load_config, save_config, load_session_config};
 pub use defaults::default_config;
