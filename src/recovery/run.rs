@@ -192,7 +192,15 @@ pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
 
     // Main processing loop
     for chunk_id in chunks_to_process {
-        progress.set_message(format!("{} - Chunk {}", pass_number, chunk_id));
+        let msg = format_progress_message(
+            pass_number,
+            chunk_id,
+            start_time.elapsed().as_secs_f64(),
+            result.chunks_processed,
+            result.sectors_read,
+            result.bytes_written,
+        );
+        progress.set_message(msg);
 
         // Calculate sector range for metadata loading
         let chunk_offset = chunk_id as u64 * state.sectors_per_chunk;
@@ -413,16 +421,56 @@ fn setup_variant_store(options: &RunOptions, pass_config: &PassConfig) -> Option
 }
 
 /// Set up progress bar
-fn setup_progress_bar(total: usize, pass_number: u8) -> ProgressBar {
+fn setup_progress_bar(total: usize, _pass_number: u8) -> ProgressBar {
     let progress = ProgressBar::new(total as u64);
     progress.set_style(
         ProgressStyle::default_bar()
-            .template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} chunks ({eta}) Pass {msg}")
+            .template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} ETA: {eta} | {msg}")
             .unwrap()
             .progress_chars("#>-"),
     );
-    progress.set_message(format!("{}", pass_number));
+    progress.set_message("starting...");
     progress
+}
+
+/// Format speed with adaptive units
+fn format_speed(bytes_per_sec: f64) -> String {
+    if bytes_per_sec >= 1_000_000_000.0 {
+        format!("{:.1} GB/s", bytes_per_sec / 1_000_000_000.0)
+    } else if bytes_per_sec >= 1_000_000.0 {
+        format!("{:.1} MB/s", bytes_per_sec / 1_000_000.0)
+    } else if bytes_per_sec >= 1_000.0 {
+        format!("{:.1} KB/s", bytes_per_sec / 1_000.0)
+    } else {
+        format!("{:.0} B/s", bytes_per_sec)
+    }
+}
+
+/// Format progress message with speeds
+fn format_progress_message(
+    pass_number: u8,
+    chunk_id: u32,
+    elapsed_secs: f64,
+    chunks_done: u32,
+    sectors_read: u64,
+    bytes_written: u64,
+) -> String {
+    if elapsed_secs < 0.1 || chunks_done == 0 {
+        return format!("Pass {} - Chunk {}", pass_number, chunk_id);
+    }
+
+    let chunks_per_sec = chunks_done as f64 / elapsed_secs;
+    let sectors_per_sec = sectors_read as f64 / elapsed_secs;
+    let bytes_per_sec = bytes_written as f64 / elapsed_secs;
+
+    format!(
+        "{:.1} ch/s | {:.0} sec/s | {} | Pass {} - Chunk {}",
+        chunks_per_sec,
+        sectors_per_sec,
+        format_speed(bytes_per_sec),
+        pass_number,
+        chunk_id
+    )
 }
 
 /// Handle case where no chunks need processing
