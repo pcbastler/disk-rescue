@@ -24,6 +24,10 @@ use recovery::{
     get_status, print_status, print_status_json, get_chunk_list, print_chunk_list,
     verify_chunks, print_verify_summary,
 };
+use report::{
+    generate_report, write_html_report, write_json_report, write_text_report,
+    print_report_summary, ReportOptions, ReportFormat,
+};
 
 #[derive(Parser)]
 #[command(name = "disk-rescue")]
@@ -459,11 +463,47 @@ async fn main() -> Result<()> {
             format,
             include_timeline,
         } => {
-            // TODO: Implement report command
-            println!("Report command not yet implemented");
-            println!("Output: {:?}", output);
-            println!("Format: {}", format);
-            println!("Include timeline: {}", include_timeline);
+            info!("Generating report");
+
+            let output_dir = std::env::current_dir()?;
+
+            let report_format = match format.to_lowercase().as_str() {
+                "json" => ReportFormat::Json,
+                "text" | "txt" => ReportFormat::Text,
+                _ => ReportFormat::Html,
+            };
+
+            let options = ReportOptions {
+                include_timeline,
+                format: report_format,
+            };
+
+            let report = generate_report(&output_dir, options)?;
+
+            // Determine output path
+            let output_path = output.unwrap_or_else(|| {
+                let ext = match report_format {
+                    ReportFormat::Html => "html",
+                    ReportFormat::Json => "json",
+                    ReportFormat::Text => "txt",
+                };
+                let timestamp = chrono::Utc::now().format("%Y%m%d_%H%M%S");
+                output_dir.join("reports").join(format!("report_{}.{}", timestamp, ext))
+            });
+
+            // Create reports directory if needed
+            if let Some(parent) = output_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+
+            // Write report
+            match report_format {
+                ReportFormat::Html => write_html_report(&report, &output_path)?,
+                ReportFormat::Json => write_json_report(&report, &output_path)?,
+                ReportFormat::Text => write_text_report(&report, &output_path)?,
+            }
+
+            print_report_summary(&report, &output_path);
         }
 
         Commands::Info { device } => {
