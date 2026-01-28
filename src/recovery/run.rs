@@ -424,14 +424,17 @@ fn process_chunk_with_merge(
         timestamp: Utc::now(),
     })?;
 
-    // Read sectors
+    // Try bulk read first (fast path)
     let read_start = Instant::now();
     let read_result = reader.read_sectors_sync(start_sector, sector_count);
     let read_duration_ms = read_start.elapsed().as_millis() as u64;
 
-    let data = match read_result {
-        Ok(data) => {
-            // Log read success
+    // Track which sectors actually failed (for metadata)
+    let mut failed_sector_list: Vec<u64> = Vec::new();
+
+    let (data, sectors_read, sectors_failed) = match read_result {
+        Ok(data) if data.len() as u64 == expected_bytes => {
+            // Fast path: got all data
             logger.log(ForensicEvent::ReadSuccess {
                 sector_start: start_sector,
                 sector_count,
@@ -439,47 +442,123 @@ fn process_chunk_with_merge(
                 bytes_read: data.len() as u64,
                 timestamp: Utc::now(),
             })?;
-            data
+            (data, sector_count, 0u64)
         }
-        Err(e) => {
-            // Log read failure
-            logger.log(ForensicEvent::ReadFailure {
+        Ok(partial_data) => {
+            // Partial read - we need to read sector by sector to find exact failures
+            warn!(
+                "Chunk {}: bulk read got {} bytes, expected {} - falling back to sector-by-sector",
+                chunk_id, partial_data.len(), expected_bytes
+            );
+
+            // Build output buffer with fill bytes
+            let mut output = vec![fill_byte; expected_bytes as usize];
+            let mut ok_count = 0u64;
+            let mut fail_count = 0u64;
+
+            // Copy what we got from the bulk read (it's the beginning sectors)
+            let bulk_sectors = partial_data.len() / state.sector_size as usize;
+            output[..partial_data.len()].copy_from_slice(&partial_data);
+            ok_count = bulk_sectors as u64;
+
+            // Try to read remaining sectors one by one
+            for sector_idx in bulk_sectors as u64..sector_count {
+                let sector = start_sector + sector_idx;
+                let offset = sector_idx as usize * state.sector_size as usize;
+
+                match reader.read_sectors_sync(sector, 1) {
+                    Ok(sector_data) if sector_data.len() == state.sector_size as usize => {
+                        // Got this sector
+                        output[offset..offset + state.sector_size as usize]
+                            .copy_from_slice(&sector_data);
+                        ok_count += 1;
+                    }
+                    Ok(_) | Err(_) => {
+                        // Failed sector - already filled with fill_byte
+                        failed_sector_list.push(sector);
+                        fail_count += 1;
+                        debug!("Sector {} failed, filled with 0x{:02X}", sector, fill_byte);
+                    }
+                }
+            }
+
+            logger.log(ForensicEvent::ReadSuccess {
                 sector_start: start_sector,
                 sector_count,
-                error: e.to_string(),
-                duration_ms: read_duration_ms,
+                duration_ms: read_start.elapsed().as_millis() as u64,
+                bytes_read: ok_count * state.sector_size as u64,
                 timestamp: Utc::now(),
             })?;
-            return Err(e);
+
+            if fail_count > 0 {
+                warn!(
+                    "Chunk {}: {} sectors OK, {} sectors failed (filled with 0x{:02X})",
+                    chunk_id, ok_count, fail_count, fill_byte
+                );
+            }
+
+            (output, ok_count, fail_count)
+        }
+        Err(e) => {
+            // Complete failure - try sector by sector from the beginning
+            warn!(
+                "Chunk {}: bulk read failed ({}), trying sector-by-sector",
+                chunk_id, e
+            );
+
+            let mut output = vec![fill_byte; expected_bytes as usize];
+            let mut ok_count = 0u64;
+            let mut fail_count = 0u64;
+
+            for sector_idx in 0..sector_count {
+                let sector = start_sector + sector_idx;
+                let offset = sector_idx as usize * state.sector_size as usize;
+
+                match reader.read_sectors_sync(sector, 1) {
+                    Ok(sector_data) if sector_data.len() == state.sector_size as usize => {
+                        output[offset..offset + state.sector_size as usize]
+                            .copy_from_slice(&sector_data);
+                        ok_count += 1;
+                    }
+                    Ok(_) | Err(_) => {
+                        failed_sector_list.push(sector);
+                        fail_count += 1;
+                        debug!("Sector {} failed, filled with 0x{:02X}", sector, fill_byte);
+                    }
+                }
+            }
+
+            if ok_count > 0 {
+                logger.log(ForensicEvent::ReadSuccess {
+                    sector_start: start_sector,
+                    sector_count: ok_count,
+                    duration_ms: read_start.elapsed().as_millis() as u64,
+                    bytes_read: ok_count * state.sector_size as u64,
+                    timestamp: Utc::now(),
+                })?;
+            }
+
+            if fail_count > 0 {
+                logger.log(ForensicEvent::ReadFailure {
+                    sector_start: start_sector,
+                    sector_count: fail_count,
+                    error: format!("{} sectors unreadable", fail_count),
+                    duration_ms: read_start.elapsed().as_millis() as u64,
+                    timestamp: Utc::now(),
+                })?;
+            }
+
+            warn!(
+                "Chunk {}: {} sectors OK, {} sectors failed (filled with 0x{:02X})",
+                chunk_id, ok_count, fail_count, fill_byte
+            );
+
+            (output, ok_count, fail_count)
         }
     };
 
-    // Check if we got the expected amount of data
-    let actual_bytes = data.len() as u64;
-    let is_complete = actual_bytes == expected_bytes;
-    let sectors_read = actual_bytes / state.sector_size as u64;
-    let sectors_failed = if is_complete { 0 } else { sector_count - sectors_read };
-
-    // Pad incomplete data to full chunk size with fill bytes
-    // This ensures all chunks have consistent size
-    let padded_data = if !is_complete && actual_bytes > 0 {
-        warn!(
-            "Chunk {}: got {} bytes, expected {} bytes ({} sectors missing) - padding with 0x{:02X}",
-            chunk_id, actual_bytes, expected_bytes, sectors_failed, fill_byte
-        );
-        let mut padded = data;
-        padded.resize(expected_bytes as usize, fill_byte);
-        padded
-    } else if !is_complete && actual_bytes == 0 {
-        warn!(
-            "Chunk {}: no data read, creating {} byte chunk filled with 0x{:02X}",
-            chunk_id, expected_bytes, fill_byte
-        );
-        vec![fill_byte; expected_bytes as usize]
-    } else {
-        data
-    };
-    let data = padded_data; // Shadow original data with padded version
+    let is_complete = sectors_failed == 0;
+    let actual_bytes = data.len() as u64; // Should always be expected_bytes now
 
     let bytes_written;
     let status;
@@ -519,9 +598,11 @@ fn process_chunk_with_merge(
         )?;
 
         let final_data = merge_result.data;
-        let final_sectors_ok = merge_result.sectors_ok;
+        // Use our tracked sectors_read, not merge_result which doesn't know about fills
+        let final_sectors_ok = sectors_read.max(merge_result.sectors_ok);
         let final_bytes = final_data.len() as u64;
-        let final_is_complete = final_bytes == expected_bytes;
+        // Complete means no failed sectors, not just having the right file size
+        let final_is_complete = sectors_failed == 0 && failed_sector_list.is_empty();
 
         if should_write || matches!(merge_result.source, crate::recovery::MergeSource::Merged) {
             let mut file = File::create(&chunk_path)
@@ -561,28 +642,26 @@ fn process_chunk_with_merge(
 
         // Create new metadata for this read attempt
         let mut new_meta = ChunkMeta::new(chunk_id, start_sector, end_sector);
-        new_meta.status = if final_is_complete {
+
+        // Status is based on whether any sectors failed, not file size
+        // (file size is always expected_bytes now because we pad)
+        new_meta.status = if sectors_failed == 0 {
             ChunkStatus::Complete
-        } else if final_bytes > 0 {
+        } else if sectors_read > 0 {
             ChunkStatus::Partial
         } else {
             ChunkStatus::Failed
         };
-        new_meta.sectors_ok = final_sectors_ok;
-        new_meta.read_times_ms.push(read_duration_ms);
+        new_meta.sectors_ok = sectors_read; // Actual sectors read, not filled
+        new_meta.read_times_ms.push(read_start.elapsed().as_millis() as u64);
         new_meta.completed_in_pass = if new_meta.status == ChunkStatus::Complete {
             Some(pass_number)
         } else {
             None
         };
 
-        // Track which sectors failed (simplified - just mark the missing range)
-        if !final_is_complete && final_sectors_ok < sector_count {
-            let first_failed = start_sector + final_sectors_ok;
-            for sector in first_failed..=end_sector {
-                new_meta.sectors_failed.push(sector);
-            }
-        }
+        // Use the actual list of failed sectors (exact positions, not assumed at end)
+        new_meta.sectors_failed = failed_sector_list.clone();
 
         // Merge with existing metadata (additive - keeps best information)
         let merged_meta = merge_chunk_meta(existing_meta, &new_meta);
