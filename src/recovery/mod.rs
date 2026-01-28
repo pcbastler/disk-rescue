@@ -9,6 +9,7 @@ mod state;
 mod init;
 mod run;
 mod status;
+mod verify;
 
 pub use orchestrator::*;
 pub use pass::*;
@@ -17,3 +18,4 @@ pub use state::*;
 pub use init::*;
 pub use run::*;
 pub use status::*;
+pub use verify::*;

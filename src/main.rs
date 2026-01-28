@@ -20,8 +20,9 @@ use chunk::{ConcatOptions, MountOptions, StreamOptions};
 use config::Config;
 use device::DeviceInfo;
 use recovery::{
-    InitOptions, RunOptions, init_session, run_recovery, print_run_summary,
+    InitOptions, RunOptions, VerifyOptions, init_session, run_recovery, print_run_summary,
     get_status, print_status, print_status_json, get_chunk_list, print_chunk_list,
+    verify_chunks, print_verify_summary,
 };
 
 #[derive(Parser)]
@@ -423,10 +424,18 @@ async fn main() -> Result<()> {
         }
 
         Commands::Verify { chunk, fix } => {
-            // TODO: Implement verify command
-            println!("Verify command not yet implemented");
-            println!("Chunk: {:?}", chunk);
-            println!("Fix: {}", fix);
+            info!("Verifying chunks");
+
+            let output_dir = std::env::current_dir()?;
+
+            let options = VerifyOptions {
+                chunk,
+                update_checksums: fix,
+                show_progress: true,
+            };
+
+            let result = verify_chunks(&output_dir, options)?;
+            print_verify_summary(&result);
         }
 
         Commands::Finalize {
