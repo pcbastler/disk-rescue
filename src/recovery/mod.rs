@@ -12,6 +12,7 @@ mod status;
 mod verify;
 mod multipass;
 mod variants;
+mod throttle;
 
 #[cfg(test)]
 mod sector_position_tests;
@@ -26,3 +27,4 @@ pub use status::*;
 pub use verify::*;
 pub use multipass::*;
 pub use variants::*;
+pub use throttle::*;

@@ -133,6 +133,13 @@ pub enum ForensicEvent {
         during_operation: bool,
         timestamp: DateTime<Utc>,
     },
+
+    // Throttle events
+    ThrottleAdjusted {
+        multiplier: f32,
+        reason: String, // "errors" or "recovery"
+        timestamp: DateTime<Utc>,
+    },
 }
 
 /// Session outcome

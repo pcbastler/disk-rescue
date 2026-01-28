@@ -24,7 +24,7 @@ use crate::recovery::{
     PassHistory, PassRun, ChunkSelector, MergeStrategy,
     default_passes, merge_chunk_data, merge_chunk_meta,
     load_or_create_chunk_meta, save_chunk_meta,
-    VariantStore,
+    VariantStore, ThrottleController,
 };
 
 /// Options for running recovery
@@ -157,6 +157,18 @@ pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
     // Open sector reader
     let mut reader = SectorReader::new(&device_path, state.sector_size, options.read_mode);
     reader.open().context("Failed to open device")?;
+
+    // Initialize throttle controller
+    let mut throttle = ThrottleController::new(&options.timing);
+    if throttle.is_enabled() {
+        info!(
+            "Throttling enabled: sector_delay={}us, chunk_delay={}ms, max_speed={}MB/s, adaptive={}",
+            options.timing.sector_delay_us,
+            options.timing.chunk_delay_ms,
+            options.timing.max_read_speed_mbps,
+            options.timing.adaptive_throttle
+        );
+    }
 
     // Initialize power controller if enabled
     let mut power_controller = if let Some(ref power_config) = options.power_config {
@@ -297,6 +309,9 @@ pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
 
         let chunk_start_time = Instant::now();
 
+        // Reset throttle timing for this chunk
+        throttle.before_chunk();
+
         match process_chunk_with_merge(
             chunk_id,
             &state,
@@ -315,6 +330,7 @@ pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
             &mut variant_store,
             &mut power_controller,
             pass_config.power_cycle_on_error,
+            &mut throttle,
         ) {
             Ok(chunk_result) => {
                 result.chunks_processed += 1;
@@ -347,6 +363,9 @@ pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
                     ChunkStatus::Failed => result.chunks_failed += 1,
                     _ => {}
                 }
+
+                // Apply chunk throttle delay
+                throttle.after_chunk(chunk_result.bytes_written);
             }
             Err(e) => {
                 error!("Failed to process chunk {}: {}", chunk_id, e);
@@ -363,6 +382,9 @@ pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
 
                 result.chunks_failed += 1;
                 result.chunks_processed += 1;
+
+                // Apply chunk throttle delay even on error
+                throttle.after_chunk(0);
             }
         }
 
@@ -388,6 +410,19 @@ pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
                 );
             }
         }
+    }
+
+    // Log throttle statistics
+    if throttle.is_enabled() {
+        let stats = throttle.stats();
+        info!(
+            "Throttle stats: multiplier={:.1}x, errors={}, successes={}, increases={}, decreases={}",
+            stats.current_multiplier,
+            stats.total_errors,
+            stats.total_successes,
+            stats.throttle_increases,
+            stats.throttle_decreases
+        );
     }
 
     // Log pass end
@@ -752,6 +787,7 @@ fn process_chunk_with_merge(
     variant_store: &mut Option<VariantStore>,
     power_controller: &mut Option<PowerController>,
     power_cycle_on_error: bool,
+    throttle: &mut ThrottleController,
 ) -> Result<ChunkProcessResult> {
     // Calculate sector range for this chunk
     let start_sector = chunk_id as u64 * state.sectors_per_chunk;
@@ -816,6 +852,7 @@ fn process_chunk_with_merge(
                         output[offset..offset + state.sector_size as usize]
                             .copy_from_slice(&consistency_result.data);
                         ok_count += 1;
+                        throttle.report_success();
 
                         // Track uncertain sectors (low confidence)
                         if consistency_result.confidence < recovery_config.consistency_threshold {
@@ -829,7 +866,9 @@ fn process_chunk_with_merge(
                     } else {
                         failed_sector_list.push(sector);
                         fail_count += 1;
+                        throttle.report_error();
                     }
+                    throttle.after_sector_read();
                 }
 
                 logger.log(ForensicEvent::ReadSuccess {
@@ -895,6 +934,7 @@ fn process_chunk_with_merge(
                         output[offset..offset + state.sector_size as usize]
                             .copy_from_slice(&consistency_result.data);
                         ok_count += 1;
+                        throttle.report_success();
 
                         if consistency_result.confidence < recovery_config.consistency_threshold {
                             uncertain_sectors.push(UncertainSector {
@@ -907,7 +947,9 @@ fn process_chunk_with_merge(
                     } else {
                         failed_sector_list.push(sector);
                         fail_count += 1;
+                        throttle.report_error();
                     }
+                    throttle.after_sector_read();
                 } else {
                     // Use retry with power cycling for individual sectors
                     let max_retries = if power_cycle_on_error { recovery_config.max_chunk_retries } else { 0 };
@@ -919,13 +961,16 @@ fn process_chunk_with_merge(
                             output[offset..offset + state.sector_size as usize]
                                 .copy_from_slice(&sector_data);
                             ok_count += 1;
+                            throttle.report_success();
                         }
                         _ => {
                             failed_sector_list.push(sector);
                             fail_count += 1;
+                            throttle.report_error();
                             debug!("Sector {} failed, filled with 0x{:02X}", sector, fill_byte);
                         }
                     }
+                    throttle.after_sector_read();
                 }
             }
 
@@ -982,6 +1027,7 @@ fn process_chunk_with_merge(
                         output[offset..offset + state.sector_size as usize]
                             .copy_from_slice(&consistency_result.data);
                         ok_count += 1;
+                        throttle.report_success();
 
                         if consistency_result.confidence < recovery_config.consistency_threshold {
                             uncertain_sectors.push(UncertainSector {
@@ -994,7 +1040,9 @@ fn process_chunk_with_merge(
                     } else {
                         failed_sector_list.push(sector);
                         fail_count += 1;
+                        throttle.report_error();
                     }
+                    throttle.after_sector_read();
                 } else {
                     // Use retry with power cycling for individual sectors
                     let max_retries = if power_cycle_on_error { recovery_config.max_chunk_retries } else { 0 };
@@ -1006,13 +1054,16 @@ fn process_chunk_with_merge(
                             output[offset..offset + state.sector_size as usize]
                                 .copy_from_slice(&sector_data);
                             ok_count += 1;
+                            throttle.report_success();
                         }
                         _ => {
                             failed_sector_list.push(sector);
                             fail_count += 1;
+                            throttle.report_error();
                             debug!("Sector {} failed/timeout, filled with 0x{:02X}", sector, fill_byte);
                         }
                     }
+                    throttle.after_sector_read();
                 }
             }
 
@@ -1079,6 +1130,7 @@ fn process_chunk_with_merge(
                         output[offset..offset + state.sector_size as usize]
                             .copy_from_slice(&consistency_result.data);
                         ok_count += 1;
+                        throttle.report_success();
 
                         if consistency_result.confidence < recovery_config.consistency_threshold {
                             uncertain_sectors.push(UncertainSector {
@@ -1091,7 +1143,9 @@ fn process_chunk_with_merge(
                     } else {
                         failed_sector_list.push(sector);
                         fail_count += 1;
+                        throttle.report_error();
                     }
+                    throttle.after_sector_read();
                 } else {
                     // Use retry with power cycling for individual sectors
                     let max_retries = if power_cycle_on_error { recovery_config.max_chunk_retries } else { 0 };
@@ -1103,13 +1157,16 @@ fn process_chunk_with_merge(
                             output[offset..offset + state.sector_size as usize]
                                 .copy_from_slice(&sector_data);
                             ok_count += 1;
+                            throttle.report_success();
                         }
                         _ => {
                             failed_sector_list.push(sector);
                             fail_count += 1;
+                            throttle.report_error();
                             debug!("Sector {} failed, filled with 0x{:02X}", sector, fill_byte);
                         }
                     }
+                    throttle.after_sector_read();
                 }
             }
 
@@ -1187,6 +1244,7 @@ fn process_chunk_with_merge(
                         output[offset..offset + state.sector_size as usize]
                             .copy_from_slice(&consistency_result.data);
                         ok_count += 1;
+                        throttle.report_success();
 
                         if consistency_result.confidence < recovery_config.consistency_threshold {
                             uncertain_sectors.push(UncertainSector {
@@ -1199,7 +1257,9 @@ fn process_chunk_with_merge(
                     } else {
                         failed_sector_list.push(sector);
                         fail_count += 1;
+                        throttle.report_error();
                     }
+                    throttle.after_sector_read();
                 } else {
                     // Use retry with power cycling for individual sectors
                     let max_retries = if power_cycle_on_error { recovery_config.max_chunk_retries } else { 0 };
@@ -1211,13 +1271,16 @@ fn process_chunk_with_merge(
                             output[offset..offset + state.sector_size as usize]
                                 .copy_from_slice(&sector_data);
                             ok_count += 1;
+                            throttle.report_success();
                         }
                         _ => {
                             failed_sector_list.push(sector);
                             fail_count += 1;
+                            throttle.report_error();
                             debug!("Sector {} failed, filled with 0x{:02X}", sector, fill_byte);
                         }
                     }
+                    throttle.after_sector_read();
                 }
             }
 

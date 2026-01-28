@@ -74,6 +74,24 @@ retry_delay_ms = 100
 # Settle time after device appears (firmware init)
 device_settle_ms = 1000
 
+# Throttling (read speed limiting to reduce stress on dying drives)
+# Delay in microseconds after each sector read (0 = disabled)
+# 1000 = 1ms, good for very sensitive drives
+sector_delay_us = 0
+
+# Delay in milliseconds after each chunk (0 = disabled)
+# Allows the drive to cool down between chunks
+chunk_delay_ms = 0
+
+# Maximum read speed in MB/s (0 = unlimited)
+# Example: 50 = max 50 MB/s
+max_read_speed_mbps = 0
+
+# Adaptive throttling
+# When enabled, automatically slows down reading after errors
+# and speeds up again after sustained success
+adaptive_throttle = false
+
 [recovery]
 # Maximum retry attempts per chunk across all passes
 max_chunk_retries = 5

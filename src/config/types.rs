@@ -186,6 +186,24 @@ pub struct TimingConfig {
     /// Settle time after device appears
     #[serde(default = "default_device_settle_ms")]
     pub device_settle_ms: u64,
+
+    // Throttling configuration
+
+    /// Delay in microseconds after each sector read (0 = disabled)
+    #[serde(default)]
+    pub sector_delay_us: u64,
+
+    /// Delay in milliseconds after each chunk (0 = disabled)
+    #[serde(default)]
+    pub chunk_delay_ms: u64,
+
+    /// Maximum read speed in MB/s (0 = unlimited)
+    #[serde(default)]
+    pub max_read_speed_mbps: u64,
+
+    /// Enable adaptive throttling (automatically slow down on errors)
+    #[serde(default)]
+    pub adaptive_throttle: bool,
 }
 
 fn default_read_timeout_ms() -> u64 {
@@ -211,6 +229,10 @@ impl Default for TimingConfig {
             batch_timeout_ms: default_batch_timeout_ms(),
             retry_delay_ms: default_retry_delay_ms(),
             device_settle_ms: default_device_settle_ms(),
+            sector_delay_us: 0,
+            chunk_delay_ms: 0,
+            max_read_speed_mbps: 0,
+            adaptive_throttle: false,
         }
     }
 }
