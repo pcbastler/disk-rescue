@@ -3,6 +3,7 @@
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
+use std::time::Duration;
 use tracing::{info, warn, Level};
 use tracing_subscriber::FmtSubscriber;
 
@@ -18,7 +19,7 @@ mod util;
 
 use chunk::{ConcatOptions, MountOptions, StreamOptions};
 use config::{Config, load_session_config};
-use device::DeviceInfo;
+use device::{DeviceInfo, SectorReader, detect_partitions, print_partition_table, PartitionDetectConfig};
 use recovery::{
     InitOptions, RunOptions, VerifyOptions, init_session, run_recovery, print_run_summary,
     get_status, print_status, print_status_json, get_chunk_list, print_chunk_list,
@@ -99,6 +100,10 @@ enum Commands {
         /// Last sector to recover (default: last sector of device)
         #[arg(long)]
         end_sector: Option<u64>,
+
+        /// Recover specific partition (1-based index, overrides start/end sector)
+        #[arg(long)]
+        partition: Option<u32>,
 
         /// Read mode: direct, buffered, direct_sync
         #[arg(long, default_value = "direct")]
@@ -243,6 +248,21 @@ enum Commands {
         /// Device path (uses config if not specified)
         #[arg(short, long)]
         device: Option<PathBuf>,
+    },
+
+    /// List partitions on a device
+    Partitions {
+        /// Device path
+        #[arg(short, long)]
+        device: PathBuf,
+
+        /// Read timeout in seconds
+        #[arg(long, default_value = "10")]
+        timeout: u64,
+
+        /// Number of read attempts per sector
+        #[arg(long, default_value = "3")]
+        attempts: u32,
     },
 
     /// Concatenate chunks into a single raw image file
@@ -458,6 +478,7 @@ async fn main() -> Result<()> {
             sectors_per_chunk,
             start_sector,
             end_sector,
+            partition,
             read_mode,
             usb_hub,
             usb_port,
@@ -465,11 +486,41 @@ async fn main() -> Result<()> {
         } => {
             info!("Initializing recovery session");
 
-            let read_mode = match read_mode.as_str() {
+            let read_mode_enum = match read_mode.as_str() {
                 "direct" => config::ReadMode::Direct,
                 "buffered" => config::ReadMode::Buffered,
                 "direct_sync" => config::ReadMode::DirectSync,
                 _ => config::ReadMode::Direct,
+            };
+
+            // Determine sector range from partition if specified
+            let (effective_start, effective_end) = if let Some(part_num) = partition {
+                info!("Detecting partition table to find partition {}...", part_num);
+
+                // Get device info for sector size
+                let device_info = DeviceInfo::from_path(&device)
+                    .context("Failed to get device information")?;
+                let dev_sector_size = sector_size.unwrap_or(device_info.logical_sector_size);
+
+                // Open device for partition detection
+                let mut reader = SectorReader::new(&device, dev_sector_size, read_mode_enum.into());
+                reader.open().context("Failed to open device for partition detection")?;
+
+                let detect_config = PartitionDetectConfig::default();
+                let table = detect_partitions(&mut reader, dev_sector_size, &detect_config)
+                    .context("Failed to detect partitions")?;
+
+                println!();
+                print_partition_table(&table, dev_sector_size);
+                println!();
+
+                let (p_start, p_end) = table.get_partition(part_num)
+                    .ok_or_else(|| anyhow::anyhow!("Partition {} not found", part_num))?;
+
+                info!("Selected partition {}: sectors {}-{}", part_num, p_start, p_end);
+                (p_start, Some(p_end))
+            } else {
+                (start_sector.unwrap_or(0), end_sector)
             };
 
             let options = InitOptions {
@@ -477,9 +528,9 @@ async fn main() -> Result<()> {
                 output_dir: output.clone(),
                 sector_size,
                 sectors_per_chunk,
-                start_sector: start_sector.unwrap_or(0),
-                end_sector,
-                read_mode,
+                start_sector: effective_start,
+                end_sector: effective_end,
+                read_mode: read_mode_enum,
                 usb_hub,
                 usb_port,
             };
@@ -697,6 +748,37 @@ async fn main() -> Result<()> {
                     println!("Rotation:          {} RPM", rpm);
                 }
             }
+        }
+
+        Commands::Partitions { device, timeout, attempts } => {
+            info!("Detecting partitions on {:?}", device);
+
+            let device_info = DeviceInfo::from_path(&device)
+                .context("Failed to get device information")?;
+
+            println!("Device: {:?}", device);
+            println!("Size:   {:.2} GB ({} sectors)",
+                device_info.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                device_info.total_sectors);
+            println!();
+
+            let mut reader = SectorReader::new(
+                &device,
+                device_info.logical_sector_size,
+                config::ReadMode::Direct.into(),
+            );
+            reader.open().context("Failed to open device")?;
+
+            let detect_config = PartitionDetectConfig {
+                read_timeout: Duration::from_secs(timeout),
+                read_attempts: attempts,
+                retry_delay: Duration::from_millis(100),
+            };
+
+            let table = detect_partitions(&mut reader, device_info.logical_sector_size, &detect_config)
+                .context("Failed to detect partitions")?;
+
+            print_partition_table(&table, device_info.logical_sector_size);
         }
 
         Commands::Concat {

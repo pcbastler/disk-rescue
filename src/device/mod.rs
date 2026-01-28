@@ -5,7 +5,9 @@
 mod info;
 mod reader;
 mod read_mode;
+mod partition;
 
 pub use info::*;
 pub use reader::*;
 pub use read_mode::*;
+pub use partition::*;

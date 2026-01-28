@@ -31,3 +31,4 @@ test123
 # Config with sensitive data
 config.toml
 !config.example.toml
+tests/test_disk.img
