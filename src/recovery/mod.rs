@@ -8,6 +8,7 @@ mod consistency;
 mod state;
 mod init;
 mod run;
+mod status;
 
 pub use orchestrator::*;
 pub use pass::*;
@@ -15,3 +16,4 @@ pub use consistency::*;
 pub use state::*;
 pub use init::*;
 pub use run::*;
+pub use status::*;

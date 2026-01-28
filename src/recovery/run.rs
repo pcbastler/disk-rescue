@@ -31,6 +31,8 @@ pub struct RunOptions {
     pub dry_run: bool,
     /// Read mode
     pub read_mode: ReadMode,
+    /// Skip already complete chunks (resume mode)
+    pub skip_complete: bool,
 }
 
 /// Result of a recovery run
@@ -272,6 +274,29 @@ fn determine_chunks(state: &RecoveryState, options: &RunOptions) -> Result<Vec<u
         chunks = (from..=to).collect();
     }
 
+    // Filter out complete chunks if skip_complete is enabled
+    if options.skip_complete {
+        let meta_dir = options.output_dir.join("meta");
+        let original_count = chunks.len();
+
+        chunks.retain(|&chunk_id| {
+            let meta_path = meta_dir.join(format!("{:06}.json", chunk_id));
+            if let Ok(content) = fs::read_to_string(&meta_path) {
+                if let Ok(meta) = serde_json::from_str::<ChunkMeta>(&content) {
+                    // Skip if complete
+                    return meta.status != ChunkStatus::Complete;
+                }
+            }
+            // Keep chunk if we can't read metadata (assume pending)
+            true
+        });
+
+        let skipped = original_count - chunks.len();
+        if skipped > 0 {
+            info!("Skipping {} already complete chunks", skipped);
+        }
+    }
+
     // Reverse if requested
     if options.reverse {
         chunks.reverse();
@@ -319,6 +344,7 @@ mod tests {
             reverse: false,
             dry_run: false,
             read_mode: ReadMode::Buffered,
+            skip_complete: false,
         };
 
         let chunks = determine_chunks(&state, &options).unwrap();
@@ -336,6 +362,7 @@ mod tests {
             reverse: false,
             dry_run: false,
             read_mode: ReadMode::Buffered,
+            skip_complete: false,
         };
 
         let chunks = determine_chunks(&state, &options).unwrap();
@@ -353,6 +380,7 @@ mod tests {
             reverse: true,
             dry_run: false,
             read_mode: ReadMode::Buffered,
+            skip_complete: false,
         };
 
         let chunks = determine_chunks(&state, &options).unwrap();

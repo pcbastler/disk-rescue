@@ -19,7 +19,10 @@ mod util;
 use chunk::{ConcatOptions, MountOptions, StreamOptions};
 use config::Config;
 use device::DeviceInfo;
-use recovery::{InitOptions, RunOptions, init_session, run_recovery, print_run_summary};
+use recovery::{
+    InitOptions, RunOptions, init_session, run_recovery, print_run_summary,
+    get_status, print_status, print_status_json, get_chunk_list, print_chunk_list,
+};
 
 #[derive(Parser)]
 #[command(name = "disk-rescue")]
@@ -396,17 +399,27 @@ async fn main() -> Result<()> {
                 reverse,
                 dry_run,
                 read_mode: config::ReadMode::Buffered, // TODO: make configurable
+                skip_complete: true, // Always resume by default
             };
 
             let result = run_recovery(options)?;
             print_run_summary(&result);
         }
 
-        Commands::Status { json, chunks } => {
-            // TODO: Implement status command
-            println!("Status command not yet implemented");
-            println!("JSON: {}", json);
-            println!("Show chunks: {}", chunks);
+        Commands::Status { json, chunks: show_chunks } => {
+            let output_dir = std::env::current_dir()?;
+
+            if show_chunks {
+                let chunk_list = get_chunk_list(&output_dir)?;
+                print_chunk_list(&chunk_list);
+            } else {
+                let status = get_status(&output_dir)?;
+                if json {
+                    print_status_json(&status)?;
+                } else {
+                    print_status(&status);
+                }
+            }
         }
 
         Commands::Verify { chunk, fix } => {
