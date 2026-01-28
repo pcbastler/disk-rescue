@@ -157,6 +157,10 @@ pub enum Commands {
         /// Show detailed chunk list
         #[arg(long)]
         chunks: bool,
+
+        /// Show 2D chunk map visualization
+        #[arg(long)]
+        map: bool,
     },
 
     /// Verify chunk integrity

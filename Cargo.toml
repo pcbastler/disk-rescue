@@ -40,6 +40,7 @@ libc = "0.2"
 # Progress display
 indicatif = "0.17"
 console = "0.15"
+term_size = "0.3"
 
 # Checksums
 sha2 = "0.10"

@@ -72,8 +72,8 @@ pub async fn execute(command: Commands) -> Result<()> {
             read_mode,
         ),
 
-        Commands::Status { directory, json, chunks } => {
-            status::run(directory, json, chunks)
+        Commands::Status { directory, json, chunks, map } => {
+            status::run(directory, json, chunks, map)
         }
 
         Commands::Verify { directory, chunk, fix } => {

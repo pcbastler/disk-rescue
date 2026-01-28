@@ -10,6 +10,21 @@ use std::path::Path;
 use crate::chunk::{ChunkMeta, ChunkStatus};
 use crate::recovery::RecoveryState;
 
+// ANSI color codes
+const RESET: &str = "\x1b[0m";
+const GREEN: &str = "\x1b[38;5;46m";
+const YELLOW: &str = "\x1b[38;5;226m";
+const ORANGE: &str = "\x1b[38;5;208m";
+const RED: &str = "\x1b[38;5;196m";
+const GRAY: &str = "\x1b[38;5;240m";
+const CYAN: &str = "\x1b[38;5;51m";
+
+// Chunk symbols
+const SYM_COMPLETE: &str = "●";
+const SYM_PENDING: &str = "○";
+const SYM_DAMAGED: &str = "◉";
+const SYM_PROCESSING: [&str; 4] = ["◐", "◓", "◑", "◒"];
+
 /// Summary of recovery status
 #[derive(Debug)]
 pub struct RecoveryStatus {
@@ -215,6 +230,347 @@ pub fn print_chunk_list(chunks: &[(u32, ChunkStatus)]) {
             ChunkStatus::Failed => "✗",
         };
         println!("{:>6}: {} {:?}", id, symbol, status);
+    }
+}
+
+/// Chunk info for map rendering
+#[derive(Debug, Clone)]
+struct ChunkInfo {
+    status: ChunkStatus,
+    damage_percent: f32,
+}
+
+/// Print 2D chunk map visualization
+pub fn print_chunk_map(output_dir: &Path) -> Result<()> {
+    let state_path = output_dir.join("state.json");
+    let state = RecoveryState::load(&state_path)
+        .context("Failed to load recovery state")?;
+
+    let meta_dir = output_dir.join("meta");
+    let chunk_data = load_chunk_data(&meta_dir, state.total_chunks, state.sectors_per_chunk)?;
+
+    // Get terminal size
+    let (term_width, term_height) = get_terminal_size();
+
+    // Reserve space for header, legend, and stats
+    let map_width = (term_width - 8).max(20);  // Leave space for row numbers
+    let map_height = (term_height - 15).max(5); // Leave space for header/footer
+
+    // Calculate scaling
+    let total_chunks = state.total_chunks as usize;
+    let (cols, rows, chunks_per_cell) = calculate_map_dimensions(total_chunks, map_width, map_height);
+
+    // Print header
+    println!();
+    println!("{}Chunk Map{} - {} chunks ({} cols × {} rows, 1 char = {} chunk{})",
+        CYAN, RESET,
+        total_chunks, cols, rows, chunks_per_cell,
+        if chunks_per_cell > 1 { "s" } else { "" }
+    );
+    println!("{}", "═".repeat(cols + 6));
+    println!();
+
+    // Print column header
+    print!("      ");
+    for c in 0..cols {
+        if c % 10 == 0 {
+            print!("{}", (c / 10) % 10);
+        } else {
+            print!(" ");
+        }
+    }
+    println!();
+    print!("      ");
+    for c in 0..cols {
+        print!("{}", c % 10);
+    }
+    println!();
+    println!("      {}", "─".repeat(cols));
+
+    // Print map rows
+    for row in 0..rows {
+        print!("{:>4}  ", row * cols * chunks_per_cell);
+
+        for col in 0..cols {
+            let start_chunk = (row * cols + col) * chunks_per_cell;
+            let end_chunk = (start_chunk + chunks_per_cell).min(total_chunks);
+
+            if start_chunk >= total_chunks {
+                print!(" ");
+                continue;
+            }
+
+            // Aggregate chunks for this cell
+            let cell_info = aggregate_chunks(&chunk_data, start_chunk, end_chunk);
+            let (symbol, color) = get_cell_display(&cell_info);
+
+            print!("{}{}{}", color, symbol, RESET);
+        }
+        println!();
+    }
+
+    // Print legend and stats
+    println!();
+    println!("{}Legend:{}", CYAN, RESET);
+    println!("  {}{}{}  complete     {}{}{}  pending     {}{}{}  damaged (1-25%%)",
+        GREEN, SYM_COMPLETE, RESET,
+        GRAY, SYM_PENDING, RESET,
+        GREEN, SYM_DAMAGED, RESET);
+    println!("  {}{}{}  damaged (26-50%%)   {}{}{}  damaged (51-75%%)   {}{}{}  damaged (76-100%%)",
+        YELLOW, SYM_DAMAGED, RESET,
+        ORANGE, SYM_DAMAGED, RESET,
+        RED, SYM_DAMAGED, RESET);
+    println!("  {}◐ ◓ ◑ ◒{}  processing (animated)",
+        CYAN, RESET);
+
+    // Print statistics
+    let status = get_status(output_dir)?;
+    println!();
+    println!("{}Statistics:{}", CYAN, RESET);
+    println!("  Progress:   {:.1}%", status.percent_complete);
+    println!("  Complete:   {:>6}  {}{}{}",
+        status.chunks_complete, GREEN, SYM_COMPLETE, RESET);
+    println!("  Partial:    {:>6}  {}{}{}",
+        status.chunks_partial, ORANGE, SYM_DAMAGED, RESET);
+    println!("  Failed:     {:>6}  {}{}{}",
+        status.chunks_failed, RED, SYM_DAMAGED, RESET);
+    println!("  Pending:    {:>6}  {}{}{}",
+        status.chunks_pending, GRAY, SYM_PENDING, RESET);
+    println!();
+
+    // Print damaged regions summary
+    print_damaged_regions(&chunk_data, cols, chunks_per_cell, state.sectors_per_chunk);
+
+    Ok(())
+}
+
+/// Load chunk data with damage percentage
+fn load_chunk_data(meta_dir: &Path, total_chunks: u32, _sectors_per_chunk: u64) -> Result<Vec<ChunkInfo>> {
+    let mut data = Vec::with_capacity(total_chunks as usize);
+
+    for chunk_id in 0..total_chunks {
+        let meta_path = meta_dir.join(format!("{:06}.json", chunk_id));
+
+        let info = if meta_path.exists() {
+            let content = fs::read_to_string(&meta_path)?;
+            let meta: ChunkMeta = serde_json::from_str(&content)?;
+
+            let damage_percent = if meta.status == ChunkStatus::Complete {
+                0.0
+            } else {
+                let failed = meta.sectors_failed.len() as f32;
+                let total = (meta.end_sector - meta.start_sector + 1) as f32;
+                (failed / total * 100.0).min(100.0)
+            };
+
+            ChunkInfo {
+                status: meta.status,
+                damage_percent,
+            }
+        } else {
+            ChunkInfo {
+                status: ChunkStatus::Pending,
+                damage_percent: 0.0,
+            }
+        };
+
+        data.push(info);
+    }
+
+    Ok(data)
+}
+
+/// Get terminal size (width, height)
+fn get_terminal_size() -> (usize, usize) {
+    // Try to get terminal size from environment or use defaults
+    if let Some((w, h)) = term_size::dimensions() {
+        (w, h)
+    } else {
+        (80, 24) // Default fallback
+    }
+}
+
+/// Calculate optimal map dimensions
+fn calculate_map_dimensions(total_chunks: usize, max_width: usize, max_height: usize) -> (usize, usize, usize) {
+    // Try to fit everything with 1:1 ratio first
+    let cells_available = max_width * max_height;
+
+    if total_chunks <= cells_available {
+        // Can fit with 1:1
+        let cols = max_width.min(total_chunks);
+        let rows = (total_chunks + cols - 1) / cols;
+        if rows <= max_height {
+            return (cols, rows, 1);
+        }
+    }
+
+    // Need scaling - find optimal chunks_per_cell
+    let mut chunks_per_cell = 1;
+    loop {
+        let scaled_chunks = (total_chunks + chunks_per_cell - 1) / chunks_per_cell;
+        let cols = max_width.min(scaled_chunks);
+        let rows = (scaled_chunks + cols - 1) / cols;
+
+        if rows <= max_height {
+            return (cols, rows, chunks_per_cell);
+        }
+
+        chunks_per_cell += 1;
+
+        // Safety limit
+        if chunks_per_cell > 10000 {
+            return (max_width, max_height, (total_chunks + cells_available - 1) / cells_available);
+        }
+    }
+}
+
+/// Aggregate multiple chunks into a single cell
+fn aggregate_chunks(chunk_data: &[ChunkInfo], start: usize, end: usize) -> ChunkInfo {
+    if start >= chunk_data.len() {
+        return ChunkInfo {
+            status: ChunkStatus::Pending,
+            damage_percent: 0.0,
+        };
+    }
+
+    let end = end.min(chunk_data.len());
+    let chunks = &chunk_data[start..end];
+
+    if chunks.is_empty() {
+        return ChunkInfo {
+            status: ChunkStatus::Pending,
+            damage_percent: 0.0,
+        };
+    }
+
+    // Priority: InProgress > Failed > Partial > Pending > Complete
+    let mut has_in_progress = false;
+    let mut has_failed = false;
+    let mut has_partial = false;
+    let mut has_pending = false;
+    let mut total_damage = 0.0;
+    let mut damage_count = 0;
+
+    for chunk in chunks {
+        match chunk.status {
+            ChunkStatus::InProgress => has_in_progress = true,
+            ChunkStatus::Failed => {
+                has_failed = true;
+                total_damage += 100.0;
+                damage_count += 1;
+            }
+            ChunkStatus::Partial => {
+                has_partial = true;
+                total_damage += chunk.damage_percent;
+                damage_count += 1;
+            }
+            ChunkStatus::Pending => has_pending = true,
+            ChunkStatus::Complete => {}
+        }
+    }
+
+    let avg_damage = if damage_count > 0 {
+        total_damage / damage_count as f32
+    } else {
+        0.0
+    };
+
+    let status = if has_in_progress {
+        ChunkStatus::InProgress
+    } else if has_failed {
+        ChunkStatus::Failed
+    } else if has_partial {
+        ChunkStatus::Partial
+    } else if has_pending {
+        ChunkStatus::Pending
+    } else {
+        ChunkStatus::Complete
+    };
+
+    ChunkInfo {
+        status,
+        damage_percent: avg_damage,
+    }
+}
+
+/// Get display symbol and color for a cell
+fn get_cell_display(info: &ChunkInfo) -> (&'static str, &'static str) {
+    match info.status {
+        ChunkStatus::Complete => (SYM_COMPLETE, GREEN),
+        ChunkStatus::Pending => (SYM_PENDING, GRAY),
+        ChunkStatus::InProgress => {
+            // Use first processing symbol (animation would cycle through all 4)
+            (SYM_PROCESSING[0], CYAN)
+        }
+        ChunkStatus::Partial | ChunkStatus::Failed => {
+            let color = damage_to_color(info.damage_percent);
+            (SYM_DAMAGED, color)
+        }
+    }
+}
+
+/// Convert damage percentage to color
+fn damage_to_color(percent: f32) -> &'static str {
+    match percent as u32 {
+        0 => GREEN,
+        1..=25 => GREEN,
+        26..=50 => YELLOW,
+        51..=75 => ORANGE,
+        _ => RED,
+    }
+}
+
+/// Print summary of damaged regions
+fn print_damaged_regions(chunk_data: &[ChunkInfo], cols: usize, chunks_per_cell: usize, sectors_per_chunk: u64) {
+    // Find contiguous damaged regions
+    let mut regions: Vec<(usize, usize, f32)> = Vec::new();
+    let mut region_start: Option<usize> = None;
+    let mut region_damage = 0.0;
+    let mut region_count = 0;
+
+    for (i, chunk) in chunk_data.iter().enumerate() {
+        let is_damaged = matches!(chunk.status, ChunkStatus::Partial | ChunkStatus::Failed);
+
+        if is_damaged {
+            if region_start.is_none() {
+                region_start = Some(i);
+                region_damage = 0.0;
+                region_count = 0;
+            }
+            region_damage += chunk.damage_percent;
+            region_count += 1;
+        } else if let Some(start) = region_start {
+            let avg_damage = region_damage / region_count as f32;
+            regions.push((start, i - 1, avg_damage));
+            region_start = None;
+        }
+    }
+
+    // Handle region at end
+    if let Some(start) = region_start {
+        let avg_damage = region_damage / region_count as f32;
+        regions.push((start, chunk_data.len() - 1, avg_damage));
+    }
+
+    if regions.is_empty() {
+        println!("{}No damaged regions found.{}", GREEN, RESET);
+        return;
+    }
+
+    println!("{}Damaged regions:{}", CYAN, RESET);
+    for (start, end, avg_damage) in regions.iter().take(10) {
+        let row = start / (cols * chunks_per_cell);
+        let col = (start % (cols * chunks_per_cell)) / chunks_per_cell;
+        let start_sector = *start as u64 * sectors_per_chunk;
+        let end_sector = (*end as u64 + 1) * sectors_per_chunk - 1;
+
+        let color = damage_to_color(*avg_damage);
+        println!("  Chunks #{}-#{} (Row {}, Col {}): {}{:.0}% damaged{}, sectors {}-{}",
+            start, end, row, col, color, avg_damage, RESET, start_sector, end_sector);
+    }
+
+    if regions.len() > 10 {
+        println!("  ... and {} more regions", regions.len() - 10);
     }
 }
 
