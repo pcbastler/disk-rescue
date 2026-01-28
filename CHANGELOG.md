@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Partition table detection for **MBR** and **GPT** with recovery-safe reading, allowing users to list and recover specific partitions by index.
 - Sector range support for partial disk recovery, allowing users to specify a start and end sector for targeted recovery operations.
 - Read speed throttling to minimize stress on failing drives, including sector and chunk delays, maximum read speed limits, and adaptive throttling that adjusts based on error rates.
 - Multi-pass recovery with configurable strategies (Quick Scan, Thorough, Aggressive, Final Verification)
