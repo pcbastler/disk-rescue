@@ -1,0 +1,166 @@
+# config.example.toml - Disk Rescue Configuration
+# 
+# Copy this file to config.toml and adjust for your setup.
+# This example is configured for recovering a NVMe SSD
+# with a failing controller via USB enclosure.
+
+[device]
+# Block device path (required)
+path = "/dev/sdb"
+
+# Sector size - usually auto-detected
+# Typical values: 512 (logical), 4096 (physical/4Kn drives)
+# sector_size = 512
+
+# Total sectors - usually auto-detected
+# total_sectors = 3907029168
+
+# Read mode:
+# - "direct"      : O_DIRECT - bypass kernel cache (recommended for recovery)
+# - "buffered"    : Normal buffered I/O through kernel cache
+# - "direct_sync" : O_DIRECT + O_SYNC - most paranoid mode
+read_mode = "direct"
+
+[output]
+# Output directory for chunks, logs, and reports (required)
+directory = "/mnt/recovery/nvme-rescue"
+
+# Sectors per chunk
+# Default: 200_000 (~97 MB at 512 bytes/sector)
+# For debugging: 10_000 (~4.8 MB at 512 bytes/sector)
+sectors_per_chunk = 200_000
+
+# Byte value to fill unreadable sectors with
+# All filled sectors are documented in bad_sectors.txt
+bad_sector_fill = 0x00
+
+# Create sparse file for final image (holes for unread areas)
+sparse_output = false
+
+[power]
+# Enable USB power cycling for stuck controllers
+enabled = true
+
+# USB hub location (from `uhubctl` output)
+usb_hub = "2-1"
+
+# USB port number on the hub
+usb_port = 2
+
+# Power off duration in milliseconds
+# Time for capacitors to discharge
+# NVMe may need longer (3000ms), HDD shorter (1000ms)
+power_off_ms = 2000
+
+# Additional wait after power on before accessing device
+power_on_wait_ms = 1000
+
+# Maximum time to wait for device to appear after power on
+device_timeout_ms = 30000
+
+# Minimum interval between power cycles (prevents rapid cycling)
+min_cycle_interval_ms = 5000
+
+[timing]
+# Timeout for individual read operations
+read_timeout_ms = 10000
+
+# Timeout for entire batch processing
+batch_timeout_ms = 60000
+
+# Delay between read retries
+retry_delay_ms = 100
+
+# Settle time after device appears (firmware init)
+device_settle_ms = 1000
+
+[recovery]
+# Maximum retry attempts per chunk across all passes
+max_chunk_retries = 5
+
+# Maximum retries per individual sector (in final pass)
+max_sector_retries = 10
+
+# Number of reads for consistency verification
+# Data is considered reliable if majority of reads match
+consistency_reads = 3
+
+# Minimum confidence threshold (0.0 - 1.0)
+# 0.66 = at least 2/3 reads must match
+consistency_threshold = 0.66
+
+# Save all read variants for uncertain sectors
+# Enables later forensic analysis of conflicting reads
+save_variants = true
+
+[logging]
+# Console output level: trace, debug, info, warn, error
+console_level = "info"
+
+# Log file level (more verbose than console)
+file_level = "debug"
+
+# Enable forensic logging (detailed event log in JSON Lines format)
+# Creates machine-readable log for post-mortem analysis
+forensic = true
+
+# Forensic log format: "json_lines" or "binary"
+forensic_format = "json_lines"
+
+# Log rotation size in MB (0 = no rotation)
+rotate_size_mb = 100
+
+
+# ============================================================================
+# RECOVERY PASSES
+# ============================================================================
+# Each pass processes chunks with different strategies.
+# Passes are executed in order. Later passes target chunks that
+# failed or were only partially recovered in earlier passes.
+
+# Pass 1: Fast scan with large batches
+# Goal: Quickly recover all "easy" sectors
+[[passes]]
+name = "Fast Scan"
+batch_sectors = 10_000        # Read 10,000 sectors at a time
+max_retries = 1               # Only 1 retry per batch
+power_cycle_on_error = true   # Power cycle on errors
+skip_completed = true         # Skip already completed chunks
+consistency_check = false     # No multi-read verification
+direction = "forward"         # Read from start to end
+
+# Pass 2: Medium batches for partial chunks
+# Goal: Recover more sectors from partially-read chunks
+[[passes]]
+name = "Medium Retry"
+batch_sectors = 1_000
+max_retries = 3
+power_cycle_on_error = true
+skip_completed = true
+target_status = ["partial", "failed"]  # Only retry these
+consistency_check = false
+direction = "forward"
+
+# Pass 3: Small batches with reverse direction
+# Goal: Approach problem areas from different angles
+[[passes]]
+name = "Fine Recovery"
+batch_sectors = 100
+max_retries = 5
+power_cycle_on_error = true
+skip_completed = true
+target_status = ["partial", "failed"]
+consistency_check = false
+direction = "reverse"          # Read from end to start
+
+# Pass 4: Sector-by-sector with consistency check
+# Goal: Maximum effort for remaining problem sectors
+[[passes]]
+name = "Sector-by-Sector"
+batch_sectors = 1              # One sector at a time
+max_retries = 10
+power_cycle_on_error = true
+skip_completed = true
+target_status = ["partial", "failed"]
+consistency_check = true       # Read each sector multiple times
+direction = "alternating"      # Alternate forward/reverse

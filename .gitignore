@@ -1,0 +1,27 @@
+# Rust
+/target/
+Cargo.lock
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Recovery output (don't commit actual recovery data)
+/recovery/
+*.raw
+*.bin
+
+# Logs
+*.log
+*.jsonl
+
+# Config with sensitive data
+config.toml
+!config.example.toml

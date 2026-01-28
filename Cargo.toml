@@ -1,0 +1,77 @@
+[package]
+name = "disk-rescue"
+version = "0.1.0"
+edition = "2021"
+authors = ["Sebastian"]
+description = "Sector-based recovery tool for failing storage devices with USB power-cycling support"
+license = "LicenseRef-Proprietary"
+repository = "https://git.apps.pcbastler.de/things/disk-rescue"
+keywords = ["recovery", "disk", "nvme", "ssd", "data-recovery"]
+categories = ["command-line-utilities", "filesystem"]
+
+[dependencies]
+# CLI
+clap = { version = "4", features = ["derive", "env"] }
+
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+
+# Time handling
+chrono = { version = "0.4", features = ["serde"] }
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+tracing-appender = "0.2"
+
+# Error handling
+anyhow = "1"
+thiserror = "1"
+
+# Low-level I/O
+nix = { version = "0.28", features = ["fs", "ioctl"] }
+libc = "0.2"
+
+# Progress display
+indicatif = "0.17"
+console = "0.15"
+
+# Checksums
+sha2 = "0.10"
+crc32fast = "1"
+
+# UUID
+uuid = { version = "1", features = ["v4", "serde"] }
+
+# HTML templating
+handlebars = "6"
+
+# Byte formatting
+bytesize = "1"
+
+# Human-readable durations
+humantime = "2"
+
+# Human-readable duration parsing
+humantime-serde = "1"
+
+[dev-dependencies]
+tempfile = "3"
+assert_cmd = "2"
+predicates = "3"
+
+[features]
+default = []
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 3
+
+[profile.dev]
+opt-level = 1  # Slightly optimize dev builds for faster I/O testing
