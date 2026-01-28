@@ -196,6 +196,30 @@ pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
     // Animation frame counter for map mode
     let mut animation_frame: usize = 0;
 
+    // In-memory chunk status tracking for fast map updates
+    let mut chunk_statuses: Vec<ChunkStatus> = vec![ChunkStatus::Pending; state.total_chunks as usize];
+
+    // Load existing statuses from metadata
+    if options.show_map {
+        for chunk_id in 0..state.total_chunks {
+            let meta_path = meta_dir.join(format!("{:06}.json", chunk_id));
+            if meta_path.exists() {
+                if let Ok(content) = fs::read_to_string(&meta_path) {
+                    if let Ok(meta) = serde_json::from_str::<crate::chunk::ChunkMeta>(&content) {
+                        chunk_statuses[chunk_id as usize] = meta.status;
+                    }
+                }
+            }
+        }
+    }
+
+    // Get device name for display
+    let device_name = state
+        .device_info
+        .as_ref()
+        .map(|d| d.path.to_string_lossy().to_string())
+        .unwrap_or_else(|| "Unknown".to_string());
+
     // Main processing loop
     for chunk_id in chunks_to_process {
         // Update display based on mode
@@ -210,7 +234,9 @@ pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
                 elapsed_secs: start_time.elapsed().as_secs_f64(),
             };
             if let Err(e) = print_chunk_map_live(
-                &options.output_dir,
+                state.total_chunks,
+                &chunk_statuses,
+                &device_name,
                 Some(chunk_id),
                 animation_frame,
                 &live_progress,
@@ -280,6 +306,11 @@ pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
             Ok(chunk_result) => {
                 update_result_from_chunk(&mut result, chunk_id, previous_status, &chunk_result);
 
+                // Update in-memory status for map display
+                if options.show_map {
+                    chunk_statuses[chunk_id as usize] = chunk_result.status;
+                }
+
                 logger.log(ForensicEvent::ChunkComplete {
                     chunk_id,
                     status: chunk_result.status.clone(),
@@ -295,6 +326,11 @@ pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
                 result.chunk_results.insert(chunk_id, ChunkStatus::Failed);
                 result.chunks_failed += 1;
                 result.chunks_processed += 1;
+
+                // Update in-memory status for map display
+                if options.show_map {
+                    chunk_statuses[chunk_id as usize] = ChunkStatus::Failed;
+                }
 
                 logger.log(ForensicEvent::ChunkComplete {
                     chunk_id,
@@ -324,7 +360,14 @@ pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
             bytes_written: result.bytes_written,
             elapsed_secs: start_time.elapsed().as_secs_f64(),
         };
-        let _ = print_chunk_map_live(&options.output_dir, None, 0, &live_progress);
+        let _ = print_chunk_map_live(
+            state.total_chunks,
+            &chunk_statuses,
+            &device_name,
+            None,
+            0,
+            &live_progress,
+        );
         println!("\n{}Recovery complete!{}", "\x1b[32m", "\x1b[0m");
     } else {
         progress.finish_with_message("Complete");
