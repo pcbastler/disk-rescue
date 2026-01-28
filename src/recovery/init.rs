@@ -37,14 +37,13 @@ pub struct InitResult {
 
 /// Initialize a new recovery session
 pub fn init_session(options: InitOptions) -> Result<InitResult> {
-    // Step 1: Check device exists
-    if !options.device_path.exists() {
-        bail!("Device not found: {:?}", options.device_path);
-    }
+    // Step 1: Check device exists and get absolute path
+    let device_path = options.device_path.canonicalize()
+        .with_context(|| format!("Device not found: {:?}", options.device_path))?;
 
     // Step 2: Get device info
     info!("Detecting device information...");
-    let device_info = DeviceInfo::from_path(&options.device_path)
+    let device_info = DeviceInfo::from_path(&device_path)
         .context("Failed to get device information")?;
 
     info!("Device: {}", device_info.summary());

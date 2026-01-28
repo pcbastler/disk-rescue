@@ -1,0 +1,361 @@
+//! Core recovery execution
+//!
+//! Reads sectors from the source device and writes chunk files.
+
+use anyhow::{bail, Context, Result};
+use indicatif::{ProgressBar, ProgressStyle};
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+use tracing::{debug, error, info, warn};
+
+use crate::chunk::{ChunkMeta, ChunkStatus};
+use crate::config::ReadMode;
+use crate::device::SectorReader;
+use crate::recovery::{load_session, RecoveryState};
+
+/// Options for running recovery
+pub struct RunOptions {
+    /// Output directory (containing state.json)
+    pub output_dir: PathBuf,
+    /// Specific chunk to process (None = all pending)
+    pub chunk: Option<u32>,
+    /// Start from this chunk
+    pub from_chunk: Option<u32>,
+    /// End at this chunk
+    pub to_chunk: Option<u32>,
+    /// Process in reverse order
+    pub reverse: bool,
+    /// Dry run (don't write data)
+    pub dry_run: bool,
+    /// Read mode
+    pub read_mode: ReadMode,
+}
+
+/// Result of a recovery run
+#[derive(Debug)]
+pub struct RunResult {
+    pub chunks_processed: u32,
+    pub chunks_complete: u32,
+    pub chunks_partial: u32,
+    pub chunks_failed: u32,
+    pub sectors_read: u64,
+    pub sectors_failed: u64,
+    pub bytes_written: u64,
+    pub duration: std::time::Duration,
+}
+
+/// Run the recovery process
+pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
+    // Load session state
+    let state = load_session(&options.output_dir)
+        .context("Failed to load recovery session. Did you run 'init' first?")?;
+
+    info!("Resuming session: {}", state.session_id);
+    info!("Device: {:?}", state.device_info.as_ref().map(|d| &d.path));
+
+    // Get device path from state
+    let device_path = state
+        .device_info
+        .as_ref()
+        .map(|d| d.path.clone())
+        .ok_or_else(|| anyhow::anyhow!("No device info in state"))?;
+
+    // Open sector reader
+    let mut reader = SectorReader::new(&device_path, state.sector_size, options.read_mode);
+    reader.open().context("Failed to open device")?;
+
+    // Determine which chunks to process
+    let chunks_to_process = determine_chunks(&state, &options)?;
+
+    if chunks_to_process.is_empty() {
+        info!("No chunks to process");
+        return Ok(RunResult {
+            chunks_processed: 0,
+            chunks_complete: 0,
+            chunks_partial: 0,
+            chunks_failed: 0,
+            sectors_read: 0,
+            sectors_failed: 0,
+            bytes_written: 0,
+            duration: std::time::Duration::ZERO,
+        });
+    }
+
+    info!("Processing {} chunks", chunks_to_process.len());
+
+    // Set up progress bar
+    let progress = ProgressBar::new(chunks_to_process.len() as u64);
+    progress.set_style(
+        ProgressStyle::default_bar()
+            .template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} chunks ({eta})")
+            .unwrap()
+            .progress_chars("#>-"),
+    );
+
+    let start_time = Instant::now();
+    let mut result = RunResult {
+        chunks_processed: 0,
+        chunks_complete: 0,
+        chunks_partial: 0,
+        chunks_failed: 0,
+        sectors_read: 0,
+        sectors_failed: 0,
+        bytes_written: 0,
+        duration: std::time::Duration::ZERO,
+    };
+
+    let chunks_dir = options.output_dir.join("chunks");
+    let meta_dir = options.output_dir.join("meta");
+
+    for chunk_id in chunks_to_process {
+        progress.set_message(format!("Chunk {}", chunk_id));
+
+        match process_chunk(
+            chunk_id,
+            &state,
+            &mut reader,
+            &chunks_dir,
+            &meta_dir,
+            options.dry_run,
+        ) {
+            Ok(chunk_result) => {
+                result.chunks_processed += 1;
+                result.sectors_read += chunk_result.sectors_read;
+                result.sectors_failed += chunk_result.sectors_failed;
+                result.bytes_written += chunk_result.bytes_written;
+
+                match chunk_result.status {
+                    ChunkStatus::Complete => result.chunks_complete += 1,
+                    ChunkStatus::Partial => result.chunks_partial += 1,
+                    ChunkStatus::Failed => result.chunks_failed += 1,
+                    _ => {}
+                }
+            }
+            Err(e) => {
+                error!("Failed to process chunk {}: {}", chunk_id, e);
+                result.chunks_failed += 1;
+                result.chunks_processed += 1;
+            }
+        }
+
+        progress.inc(1);
+    }
+
+    progress.finish_with_message("Complete");
+
+    result.duration = start_time.elapsed();
+
+    Ok(result)
+}
+
+/// Result of processing a single chunk
+struct ChunkProcessResult {
+    status: ChunkStatus,
+    sectors_read: u64,
+    sectors_failed: u64,
+    bytes_written: u64,
+}
+
+/// Process a single chunk
+fn process_chunk(
+    chunk_id: u32,
+    state: &RecoveryState,
+    reader: &mut SectorReader,
+    chunks_dir: &Path,
+    meta_dir: &Path,
+    dry_run: bool,
+) -> Result<ChunkProcessResult> {
+    // Calculate sector range for this chunk
+    let start_sector = chunk_id as u64 * state.sectors_per_chunk;
+    let end_sector = ((chunk_id as u64 + 1) * state.sectors_per_chunk - 1)
+        .min(state.total_sectors.saturating_sub(1));
+    let sector_count = end_sector - start_sector + 1;
+
+    debug!(
+        "Processing chunk {}: sectors {}-{} ({} sectors)",
+        chunk_id, start_sector, end_sector, sector_count
+    );
+
+    // Read sectors
+    let data = reader.read_sectors_sync(start_sector, sector_count)?;
+
+    let sectors_read = sector_count;
+    let sectors_failed = 0u64; // TODO: track individual sector failures
+    let bytes_written;
+    let status;
+
+    if dry_run {
+        bytes_written = 0;
+        status = ChunkStatus::Complete;
+        debug!("Dry run: would write {} bytes for chunk {}", data.len(), chunk_id);
+    } else {
+        // Write chunk file
+        let chunk_filename = format!(
+            "{:06}_{:011}-{:011}.bin",
+            chunk_id, start_sector, end_sector
+        );
+        let chunk_path = chunks_dir.join(&chunk_filename);
+
+        let mut file = File::create(&chunk_path)
+            .with_context(|| format!("Failed to create chunk file: {:?}", chunk_path))?;
+
+        file.write_all(&data)
+            .with_context(|| format!("Failed to write chunk file: {:?}", chunk_path))?;
+
+        file.sync_all()
+            .with_context(|| "Failed to sync chunk file")?;
+
+        bytes_written = data.len() as u64;
+
+        // Update metadata
+        let mut meta = ChunkMeta::new(chunk_id, start_sector, end_sector);
+        meta.status = if sectors_failed == 0 {
+            ChunkStatus::Complete
+        } else if sectors_failed < sector_count {
+            ChunkStatus::Partial
+        } else {
+            ChunkStatus::Failed
+        };
+        meta.total_attempts += 1;
+        meta.updated_at = chrono::Utc::now();
+        meta.sectors_ok = sector_count - sectors_failed;
+        if meta.status == ChunkStatus::Complete {
+            meta.completed_at = Some(chrono::Utc::now());
+        }
+
+        let meta_path = meta_dir.join(format!("{:06}.json", chunk_id));
+        let meta_content = serde_json::to_string_pretty(&meta)?;
+        fs::write(&meta_path, meta_content)?;
+
+        status = meta.status;
+
+        debug!(
+            "Chunk {} complete: {} bytes, status={:?}",
+            chunk_id, bytes_written, status
+        );
+    }
+
+    Ok(ChunkProcessResult {
+        status,
+        sectors_read,
+        sectors_failed,
+        bytes_written,
+    })
+}
+
+/// Determine which chunks to process based on options
+fn determine_chunks(state: &RecoveryState, options: &RunOptions) -> Result<Vec<u32>> {
+    let mut chunks: Vec<u32>;
+
+    if let Some(chunk_id) = options.chunk {
+        // Specific chunk
+        if chunk_id >= state.total_chunks {
+            bail!("Chunk {} does not exist (max: {})", chunk_id, state.total_chunks - 1);
+        }
+        chunks = vec![chunk_id];
+    } else {
+        // Range of chunks
+        let from = options.from_chunk.unwrap_or(0);
+        let to = options.to_chunk.unwrap_or(state.total_chunks - 1);
+
+        if from >= state.total_chunks || to >= state.total_chunks {
+            bail!(
+                "Chunk range {}-{} is invalid (max: {})",
+                from,
+                to,
+                state.total_chunks - 1
+            );
+        }
+
+        chunks = (from..=to).collect();
+    }
+
+    // Reverse if requested
+    if options.reverse {
+        chunks.reverse();
+    }
+
+    Ok(chunks)
+}
+
+/// Print a summary of the recovery run
+pub fn print_run_summary(result: &RunResult) {
+    println!();
+    println!("Recovery run complete!");
+    println!("======================");
+    println!("Duration:         {:?}", result.duration);
+    println!("Chunks processed: {}", result.chunks_processed);
+    println!("  Complete:       {}", result.chunks_complete);
+    println!("  Partial:        {}", result.chunks_partial);
+    println!("  Failed:         {}", result.chunks_failed);
+    println!("Sectors read:     {}", result.sectors_read);
+    println!("Sectors failed:   {}", result.sectors_failed);
+    println!("Bytes written:    {} ({:.2} MB)",
+        result.bytes_written,
+        result.bytes_written as f64 / (1024.0 * 1024.0));
+
+    let speed = if result.duration.as_secs() > 0 {
+        result.bytes_written as f64 / result.duration.as_secs_f64() / (1024.0 * 1024.0)
+    } else {
+        0.0
+    };
+    println!("Average speed:    {:.2} MB/s", speed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_determine_chunks_single() {
+        let state = RecoveryState::new(1000, 512, 100);
+        let options = RunOptions {
+            output_dir: PathBuf::new(),
+            chunk: Some(5),
+            from_chunk: None,
+            to_chunk: None,
+            reverse: false,
+            dry_run: false,
+            read_mode: ReadMode::Buffered,
+        };
+
+        let chunks = determine_chunks(&state, &options).unwrap();
+        assert_eq!(chunks, vec![5]);
+    }
+
+    #[test]
+    fn test_determine_chunks_range() {
+        let state = RecoveryState::new(1000, 512, 100);
+        let options = RunOptions {
+            output_dir: PathBuf::new(),
+            chunk: None,
+            from_chunk: Some(2),
+            to_chunk: Some(5),
+            reverse: false,
+            dry_run: false,
+            read_mode: ReadMode::Buffered,
+        };
+
+        let chunks = determine_chunks(&state, &options).unwrap();
+        assert_eq!(chunks, vec![2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn test_determine_chunks_reverse() {
+        let state = RecoveryState::new(1000, 512, 100);
+        let options = RunOptions {
+            output_dir: PathBuf::new(),
+            chunk: None,
+            from_chunk: Some(2),
+            to_chunk: Some(5),
+            reverse: true,
+            dry_run: false,
+            read_mode: ReadMode::Buffered,
+        };
+
+        let chunks = determine_chunks(&state, &options).unwrap();
+        assert_eq!(chunks, vec![5, 4, 3, 2]);
+    }
+}

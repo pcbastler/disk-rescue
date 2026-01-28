@@ -19,7 +19,7 @@ mod util;
 use chunk::{ConcatOptions, MountOptions, StreamOptions};
 use config::Config;
 use device::DeviceInfo;
-use recovery::{InitOptions, init_session};
+use recovery::{InitOptions, RunOptions, init_session, run_recovery, print_run_summary};
 
 #[derive(Parser)]
 #[command(name = "disk-rescue")]
@@ -375,27 +375,31 @@ async fn main() -> Result<()> {
         }
 
         Commands::Run {
-            pass,
+            pass: _,
             chunk,
             from_chunk,
             to_chunk,
             reverse,
             dry_run,
-            no_power_cycle,
-            continue_on_error,
+            no_power_cycle: _,
+            continue_on_error: _,
         } => {
             info!("Starting recovery");
-            
-            // TODO: Implement run command
-            println!("Run command not yet implemented");
-            println!("Pass: {:?}", pass);
-            println!("Chunk: {:?}", chunk);
-            println!("From chunk: {:?}", from_chunk);
-            println!("To chunk: {:?}", to_chunk);
-            println!("Reverse: {}", reverse);
-            println!("Dry run: {}", dry_run);
-            println!("No power cycle: {}", no_power_cycle);
-            println!("Continue on error: {}", continue_on_error);
+
+            let output_dir = std::env::current_dir()?;
+
+            let options = RunOptions {
+                output_dir,
+                chunk,
+                from_chunk,
+                to_chunk,
+                reverse,
+                dry_run,
+                read_mode: config::ReadMode::Buffered, // TODO: make configurable
+            };
+
+            let result = run_recovery(options)?;
+            print_run_summary(&result);
         }
 
         Commands::Status { json, chunks } => {
