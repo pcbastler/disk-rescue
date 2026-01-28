@@ -249,7 +249,11 @@ enum Commands {
 
     /// Show device information
     Info {
-        /// Device path (uses config if not specified)
+        /// Recovery session directory (uses device from session if no --device given)
+        #[arg(value_name = "DIRECTORY")]
+        directory: Option<PathBuf>,
+
+        /// Device path (optional if in session directory)
         #[arg(short, long)]
         device: Option<PathBuf>,
     },
@@ -748,8 +752,33 @@ async fn main() -> Result<()> {
             print_report_summary(&report, &output_path);
         }
 
-        Commands::Info { device } => {
-            let device_path = device.unwrap_or_else(|| PathBuf::from("/dev/sda"));
+        Commands::Info { directory, device } => {
+            // Determine device path: from --device or from session state
+            let device_path = if let Some(dev) = device {
+                dev
+            } else {
+                // Try to get device from session directory
+                let output_dir = match directory {
+                    Some(dir) => {
+                        if dir.is_absolute() { dir } else { std::env::current_dir()?.join(dir) }
+                    }
+                    None => std::env::current_dir()?,
+                };
+
+                let state_path = output_dir.join("state.json");
+                if state_path.exists() {
+                    let state = recovery::RecoveryState::load(&state_path)
+                        .context("Failed to load session state")?;
+                    state.device_info
+                        .map(|d| d.path)
+                        .ok_or_else(|| anyhow::anyhow!(
+                            "No device info in session. Use --device to specify device path."
+                        ))?
+                } else {
+                    bail!("No --device specified and not in a session directory.\n\
+                           Use --device /path/to/device or run from a session directory.");
+                }
+            };
 
             let info = DeviceInfo::from_path(&device_path)?;
 
