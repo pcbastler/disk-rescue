@@ -298,6 +298,14 @@ enum Commands {
         /// Skip confirmation prompt for partial disk recovery
         #[arg(long, short = 'f')]
         force: bool,
+
+        /// Fill gaps between non-contiguous regions with fill byte
+        #[arg(long)]
+        fill_gaps: bool,
+
+        /// Output only specific region (1, 2, 3, ...) when gaps exist
+        #[arg(long)]
+        region: Option<u32>,
     },
 
     /// Stream chunks to stdout for piping to compression/network/dd
@@ -803,6 +811,8 @@ async fn main() -> Result<()> {
             strict,
             no_progress,
             force,
+            fill_gaps,
+            region,
         } => {
             let (output_dir, session_config) = resolve_session(directory)?;
 
@@ -810,12 +820,22 @@ async fn main() -> Result<()> {
 
             let fill_byte = get_fill_byte(fill_byte.as_deref(), session_config.as_ref())?;
 
+            // Determine gap strategy
+            let gap_strategy = if let Some(n) = region {
+                chunk::GapStrategy::Region(n)
+            } else if fill_gaps {
+                chunk::GapStrategy::Fill
+            } else {
+                chunk::GapStrategy::Error
+            };
+
             let options = ConcatOptions {
                 fill_byte,
                 fill_pattern,
                 strict,
                 show_progress: !no_progress,
                 force,
+                gap_strategy,
                 ..Default::default()
             };
 

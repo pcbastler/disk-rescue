@@ -77,6 +77,58 @@ pub struct RecoveryRangeInfo {
     pub device_total_sectors: Option<u64>,
 }
 
+/// A contiguous region of recovered chunks
+#[derive(Debug, Clone)]
+pub struct ContiguousRegion {
+    /// Region number (1-based for user display)
+    pub region_id: u32,
+    /// First chunk ID in this region
+    pub first_chunk: u32,
+    /// Last chunk ID in this region (inclusive)
+    pub last_chunk: u32,
+    /// First sector (device-absolute)
+    pub start_sector: u64,
+    /// Last sector (device-absolute, inclusive)
+    pub end_sector: u64,
+    /// Number of chunks in this region
+    pub chunk_count: u32,
+    /// Total bytes in this region
+    pub total_bytes: u64,
+}
+
+impl ContiguousRegion {
+    /// Number of sectors in this region
+    pub fn sector_count(&self) -> u64 {
+        self.end_sector - self.start_sector + 1
+    }
+}
+
+/// Information about a gap between regions
+#[derive(Debug, Clone)]
+pub struct Gap {
+    /// First missing chunk ID
+    pub start_chunk: u32,
+    /// Last missing chunk ID
+    pub end_chunk: u32,
+    /// First missing sector (device-absolute)
+    pub start_sector: u64,
+    /// Last missing sector (device-absolute)
+    pub end_sector: u64,
+    /// Number of missing chunks
+    pub missing_chunks: u32,
+    /// Number of missing sectors
+    pub missing_sectors: u64,
+}
+
+/// Complete gap analysis information
+#[derive(Debug, Clone)]
+pub struct GapInfo {
+    /// List of contiguous regions
+    pub regions: Vec<ContiguousRegion>,
+    /// List of gaps between regions
+    pub gaps: Vec<Gap>,
+}
+
 impl RecoveryRangeInfo {
     /// Check if this is a partial disk recovery (not the full device)
     pub fn is_partial(&self) -> bool {
@@ -534,6 +586,120 @@ impl ChunkReader {
     pub fn is_partial_recovery(&self) -> bool {
         self.range_info.is_partial()
     }
+
+    /// Detect contiguous regions of present chunks
+    ///
+    /// Returns a list of regions where chunks are present without gaps.
+    /// If there are missing chunks between present chunks, multiple regions are returned.
+    pub fn detect_regions(&self) -> Vec<ContiguousRegion> {
+        let mut regions = Vec::new();
+        let mut current_region_start: Option<u32> = None;
+        let mut last_present_chunk: Option<u32> = None;
+
+        for chunk_id in 0..self.total_chunks {
+            let is_present = self.chunk(chunk_id).is_some();
+
+            if is_present {
+                match current_region_start {
+                    None => {
+                        // Start new region
+                        current_region_start = Some(chunk_id);
+                    }
+                    Some(_) => {
+                        // Check if there's a gap
+                        if let Some(last) = last_present_chunk {
+                            if chunk_id != last + 1 {
+                                // Gap detected, close current region and start new one
+                                let region = self.create_region(
+                                    regions.len() as u32 + 1,
+                                    current_region_start.unwrap(),
+                                    last,
+                                );
+                                regions.push(region);
+                                current_region_start = Some(chunk_id);
+                            }
+                        }
+                    }
+                }
+                last_present_chunk = Some(chunk_id);
+            }
+        }
+
+        // Close final region if any
+        if let (Some(start), Some(end)) = (current_region_start, last_present_chunk) {
+            let region = self.create_region(regions.len() as u32 + 1, start, end);
+            regions.push(region);
+        }
+
+        regions
+    }
+
+    /// Create a ContiguousRegion from chunk range
+    fn create_region(&self, region_id: u32, first_chunk: u32, last_chunk: u32) -> ContiguousRegion {
+        let first_chunk_info = self.chunk(first_chunk);
+        let last_chunk_info = self.chunk(last_chunk);
+
+        let start_sector = first_chunk_info
+            .map(|c| c.start_sector)
+            .unwrap_or_else(|| self.range_info.start_sector + first_chunk as u64 * self.sectors_per_chunk);
+
+        let end_sector = last_chunk_info
+            .map(|c| c.end_sector)
+            .unwrap_or_else(|| {
+                let chunk_end = self.range_info.start_sector + (last_chunk as u64 + 1) * self.sectors_per_chunk - 1;
+                chunk_end.min(self.range_info.end_sector)
+            });
+
+        let chunk_count = last_chunk - first_chunk + 1;
+        let total_bytes = (end_sector - start_sector + 1) * self.sector_size as u64;
+
+        ContiguousRegion {
+            region_id,
+            first_chunk,
+            last_chunk,
+            start_sector,
+            end_sector,
+            chunk_count,
+            total_bytes,
+        }
+    }
+
+    /// Check if there are gaps between chunks (multiple non-contiguous regions)
+    pub fn has_gaps(&self) -> bool {
+        self.detect_regions().len() > 1
+    }
+
+    /// Get information about gaps for error reporting
+    pub fn gap_info(&self) -> Option<GapInfo> {
+        let regions = self.detect_regions();
+        if regions.len() <= 1 {
+            return None;
+        }
+
+        let mut gaps = Vec::new();
+        for i in 0..regions.len() - 1 {
+            let current = &regions[i];
+            let next = &regions[i + 1];
+
+            let gap_start_chunk = current.last_chunk + 1;
+            let gap_end_chunk = next.first_chunk - 1;
+            let gap_start_sector = current.end_sector + 1;
+            let gap_end_sector = next.start_sector - 1;
+            let missing_chunks = gap_end_chunk - gap_start_chunk + 1;
+            let missing_sectors = gap_end_sector - gap_start_sector + 1;
+
+            gaps.push(Gap {
+                start_chunk: gap_start_chunk,
+                end_chunk: gap_end_chunk,
+                start_sector: gap_start_sector,
+                end_sector: gap_end_sector,
+                missing_chunks,
+                missing_sectors,
+            });
+        }
+
+        Some(GapInfo { regions, gaps })
+    }
 }
 
 #[cfg(test)]
@@ -620,5 +786,109 @@ mod tests {
             device_total_sectors: None,
         };
         assert!(info.is_partial());
+    }
+
+    #[test]
+    fn test_detect_regions_no_chunks() {
+        let reader = test_reader();
+        let regions = reader.detect_regions();
+        assert!(regions.is_empty());
+        assert!(!reader.has_gaps());
+    }
+
+    #[test]
+    fn test_detect_regions_contiguous() {
+        let mut reader = test_reader();
+        // Add chunks 0, 1, 2 (contiguous)
+        reader.chunks = vec![None; 10];
+        for i in 0..3 {
+            reader.chunks[i] = Some(ChunkInfo {
+                chunk_id: i as u32,
+                start_sector: i as u64 * 100,
+                end_sector: (i as u64 + 1) * 100 - 1,
+                file_path: PathBuf::new(),
+                status: ChunkStatus::Complete,
+                sectors_failed: Vec::new(),
+            });
+        }
+
+        let regions = reader.detect_regions();
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].first_chunk, 0);
+        assert_eq!(regions[0].last_chunk, 2);
+        assert_eq!(regions[0].chunk_count, 3);
+        assert!(!reader.has_gaps());
+    }
+
+    #[test]
+    fn test_detect_regions_with_gap() {
+        let mut reader = test_reader();
+        // Add chunks 0, 1 and 5, 6 (gap at 2, 3, 4)
+        reader.chunks = vec![None; 10];
+        for i in [0, 1, 5, 6] {
+            reader.chunks[i] = Some(ChunkInfo {
+                chunk_id: i as u32,
+                start_sector: i as u64 * 100,
+                end_sector: (i as u64 + 1) * 100 - 1,
+                file_path: PathBuf::new(),
+                status: ChunkStatus::Complete,
+                sectors_failed: Vec::new(),
+            });
+        }
+
+        let regions = reader.detect_regions();
+        assert_eq!(regions.len(), 2);
+
+        // First region: chunks 0-1
+        assert_eq!(regions[0].region_id, 1);
+        assert_eq!(regions[0].first_chunk, 0);
+        assert_eq!(regions[0].last_chunk, 1);
+        assert_eq!(regions[0].chunk_count, 2);
+
+        // Second region: chunks 5-6
+        assert_eq!(regions[1].region_id, 2);
+        assert_eq!(regions[1].first_chunk, 5);
+        assert_eq!(regions[1].last_chunk, 6);
+        assert_eq!(regions[1].chunk_count, 2);
+
+        assert!(reader.has_gaps());
+
+        // Check gap info
+        let gap_info = reader.gap_info().unwrap();
+        assert_eq!(gap_info.gaps.len(), 1);
+        assert_eq!(gap_info.gaps[0].start_chunk, 2);
+        assert_eq!(gap_info.gaps[0].end_chunk, 4);
+        assert_eq!(gap_info.gaps[0].missing_chunks, 3);
+    }
+
+    #[test]
+    fn test_detect_regions_multiple_gaps() {
+        let mut reader = test_reader();
+        // Add chunks 0, 3, 7 (gaps at 1-2 and 4-6)
+        reader.chunks = vec![None; 10];
+        for i in [0, 3, 7] {
+            reader.chunks[i] = Some(ChunkInfo {
+                chunk_id: i as u32,
+                start_sector: i as u64 * 100,
+                end_sector: (i as u64 + 1) * 100 - 1,
+                file_path: PathBuf::new(),
+                status: ChunkStatus::Complete,
+                sectors_failed: Vec::new(),
+            });
+        }
+
+        let regions = reader.detect_regions();
+        assert_eq!(regions.len(), 3);
+
+        let gap_info = reader.gap_info().unwrap();
+        assert_eq!(gap_info.gaps.len(), 2);
+
+        // First gap: chunks 1-2
+        assert_eq!(gap_info.gaps[0].start_chunk, 1);
+        assert_eq!(gap_info.gaps[0].end_chunk, 2);
+
+        // Second gap: chunks 4-6
+        assert_eq!(gap_info.gaps[1].start_chunk, 4);
+        assert_eq!(gap_info.gaps[1].end_chunk, 6);
     }
 }

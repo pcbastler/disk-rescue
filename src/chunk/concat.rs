@@ -6,7 +6,19 @@ use std::fs::File;
 use std::io::{self, BufRead, BufWriter, Write};
 use std::path::Path;
 
-use super::reader::{ChunkReader, FailedSectorStrategy, RecoveryRangeInfo};
+use super::reader::{ChunkReader, ContiguousRegion, FailedSectorStrategy, GapInfo, RecoveryRangeInfo};
+
+/// Strategy for handling gaps between chunk regions
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GapStrategy {
+    /// Error if gaps are detected (default)
+    #[default]
+    Error,
+    /// Fill gaps with fill byte
+    Fill,
+    /// Only output a specific region (1-based index)
+    Region(u32),
+}
 
 /// Options for the concat command
 pub struct ConcatOptions {
@@ -22,6 +34,8 @@ pub struct ConcatOptions {
     pub buffer_size: usize,
     /// Skip the partial recovery confirmation prompt
     pub force: bool,
+    /// Strategy for handling gaps between regions
+    pub gap_strategy: GapStrategy,
 }
 
 impl Default for ConcatOptions {
@@ -33,6 +47,7 @@ impl Default for ConcatOptions {
             show_progress: true,
             buffer_size: 1024 * 1024, // 1MB
             force: false,
+            gap_strategy: GapStrategy::Error,
         }
     }
 }
@@ -45,6 +60,10 @@ pub struct ConcatResult {
     pub sectors_filled: u64,
     /// Recovery range information (for partial disk warning)
     pub range_info: RecoveryRangeInfo,
+    /// If only a specific region was output
+    pub region_output: Option<ContiguousRegion>,
+    /// Gap info if gaps were detected
+    pub gap_info: Option<GapInfo>,
 }
 
 /// Ask the user for confirmation
@@ -60,6 +79,44 @@ fn ask_confirmation(prompt: &str) -> Result<bool> {
     Ok(answer == "y" || answer == "yes" || answer == "ja" || answer == "j")
 }
 
+/// Print gap warning
+fn print_gap_warning(gap_info: &GapInfo) {
+    println!();
+    println!("ERROR: Non-contiguous recovery detected!");
+    println!();
+    println!("Found {} separate regions with {} gap(s):", gap_info.regions.len(), gap_info.gaps.len());
+    println!();
+
+    for region in &gap_info.regions {
+        println!("  Region {}: Chunks {}-{} (sectors {}-{})",
+            region.region_id,
+            region.first_chunk,
+            region.last_chunk,
+            region.start_sector,
+            region.end_sector);
+        println!("            {} chunks, {:.2} MB",
+            region.chunk_count,
+            region.total_bytes as f64 / (1024.0 * 1024.0));
+    }
+
+    println!();
+    println!("Gaps:");
+    for (i, gap) in gap_info.gaps.iter().enumerate() {
+        println!("  Gap {}: Chunks {}-{} MISSING ({} chunks, {} sectors)",
+            i + 1,
+            gap.start_chunk,
+            gap.end_chunk,
+            gap.missing_chunks,
+            gap.missing_sectors);
+    }
+
+    println!();
+    println!("Options:");
+    println!("  --fill-gaps       Fill gaps with fill byte (creates continuous image)");
+    println!("  --region N        Output only region N (1, 2, 3, ...)");
+    println!();
+}
+
 /// Concatenate all chunks into a single output file
 pub fn concat(
     output_dir: &Path,
@@ -69,9 +126,44 @@ pub fn concat(
     let mut reader = ChunkReader::open(output_dir)
         .context("Failed to open recovery directory")?;
 
+    // Check for gaps between chunks
+    let gap_info = reader.gap_info();
+    let selected_region: Option<ContiguousRegion>;
+
+    if let Some(ref info) = gap_info {
+        match options.gap_strategy {
+            GapStrategy::Error => {
+                print_gap_warning(info);
+                bail!("Cannot create image: non-contiguous recovery with gaps");
+            }
+            GapStrategy::Fill => {
+                println!();
+                println!("WARNING: Filling {} gap(s) with fill byte 0x{:02X}",
+                    info.gaps.len(), options.fill_byte);
+                println!();
+                selected_region = None;
+            }
+            GapStrategy::Region(n) => {
+                if n == 0 || n as usize > info.regions.len() {
+                    print_gap_warning(info);
+                    bail!("Invalid region number {}. Valid: 1-{}", n, info.regions.len());
+                }
+                selected_region = Some(info.regions[n as usize - 1].clone());
+                println!();
+                println!("Outputting only Region {} (chunks {}-{})",
+                    n,
+                    selected_region.as_ref().unwrap().first_chunk,
+                    selected_region.as_ref().unwrap().last_chunk);
+                println!();
+            }
+        }
+    } else {
+        selected_region = None;
+    }
+
     // Check for partial disk recovery
     let range_info = reader.range_info().clone();
-    if range_info.is_partial() && !options.force {
+    if range_info.is_partial() && !options.force && selected_region.is_none() {
         println!();
         println!("WARNING: This is a PARTIAL disk recovery!");
         println!("  Recovery range: sectors {} - {}",
@@ -102,10 +194,18 @@ pub fn concat(
     };
     reader.set_failed_strategy(strategy);
 
+    // Determine chunks to process
+    let (chunks_to_process, total_bytes): (Vec<u32>, u64) = if let Some(ref region) = selected_region {
+        let chunks: Vec<u32> = (region.first_chunk..=region.last_chunk).collect();
+        (chunks, region.total_bytes)
+    } else {
+        let chunks: Vec<u32> = (0..reader.total_chunks()).collect();
+        (chunks, reader.total_bytes())
+    };
+
     // Get statistics for progress reporting
     let stats = reader.statistics();
-    let total_bytes = reader.total_bytes();
-    let total_chunks = reader.total_chunks();
+    let total_chunks = chunks_to_process.len() as u32;
 
     // Create output file
     let output_file = File::create(output_path)
@@ -140,10 +240,12 @@ pub fn concat(
         chunks_missing: stats.missing_chunks,
         sectors_filled: stats.sectors_missing + stats.sectors_failed,
         range_info,
+        region_output: selected_region,
+        gap_info,
     };
 
     // Process each chunk
-    for chunk_id in 0..total_chunks {
+    for (i, &chunk_id) in chunks_to_process.iter().enumerate() {
         let data = reader.read_chunk(chunk_id)
             .with_context(|| format!("Failed to read chunk {}", chunk_id))?;
 
@@ -155,7 +257,7 @@ pub fn concat(
 
         if let Some(ref pb) = progress {
             pb.set_position(result.bytes_written);
-            pb.set_message(format!("Chunk {}/{}", chunk_id + 1, total_chunks));
+            pb.set_message(format!("Chunk {}/{}", i + 1, total_chunks));
         }
     }
 
@@ -186,8 +288,23 @@ pub fn print_concat_summary(result: &ConcatResult, output_path: &Path) {
         println!("  Sectors filled: {}", result.sectors_filled);
     }
 
+    // Show region info if only a specific region was output
+    if let Some(ref region) = result.region_output {
+        println!();
+        println!("  Region {} only: chunks {}-{} (sectors {}-{})",
+            region.region_id,
+            region.first_chunk,
+            region.last_chunk,
+            region.start_sector,
+            region.end_sector);
+    } else if let Some(ref gap_info) = result.gap_info {
+        // Gaps were filled
+        println!();
+        println!("  Note: {} gap(s) were filled", gap_info.gaps.len());
+    }
+
     // Show partial recovery info
-    if result.range_info.is_partial() {
+    if result.range_info.is_partial() && result.region_output.is_none() {
         println!();
         println!("  Note: This is a PARTIAL image (sectors {}-{})",
             result.range_info.start_sector, result.range_info.end_sector);
