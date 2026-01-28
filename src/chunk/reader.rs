@@ -163,6 +163,8 @@ pub struct ChunkReader {
     failed_strategy: FailedSectorStrategy,
     /// Recovery range information for partial disk detection
     range_info: RecoveryRangeInfo,
+    /// Chunks per subdirectory (0 = all in one directory)
+    chunks_per_directory: u32,
 }
 
 impl ChunkReader {
@@ -193,6 +195,13 @@ impl ChunkReader {
             device_total_sectors,
         };
 
+        // Get chunks_per_directory from config snapshot, default to 0 for old sessions
+        let chunks_per_directory = state
+            .config_snapshot
+            .as_ref()
+            .map(|c| c.output.chunks_per_directory)
+            .unwrap_or(0);
+
         let mut reader = Self {
             output_dir: output_dir.to_path_buf(),
             chunks_dir,
@@ -204,6 +213,7 @@ impl ChunkReader {
             chunks: vec![None; state.total_chunks as usize],
             failed_strategy: FailedSectorStrategy::default(),
             range_info,
+            chunks_per_directory,
         };
 
         reader.discover_chunks()?;
@@ -221,8 +231,9 @@ impl ChunkReader {
                 if path.extension().map_or(false, |e| e == "json") {
                     if let Ok(content) = fs::read_to_string(&path) {
                         if let Ok(meta) = serde_json::from_str::<ChunkMeta>(&content) {
-                            let chunk_file = self.chunks_dir.join(meta.filename());
-                            if chunk_file.exists() {
+                            // Try both flat and subdirectory structure
+                            let chunk_file = self.find_chunk_file(&meta);
+                            if let Some(chunk_file) = chunk_file {
                                 let chunk_id = meta.chunk_id as usize;
                                 if chunk_id < self.chunks.len() {
                                     self.chunks[chunk_id] = Some(ChunkInfo {
@@ -242,10 +253,42 @@ impl ChunkReader {
         }
 
         // Also scan chunks directory for .bin files without metadata
-        for entry in fs::read_dir(&self.chunks_dir)? {
+        self.scan_chunks_directory(&self.chunks_dir.clone())?;
+
+        Ok(())
+    }
+
+    /// Find chunk file, checking both flat and subdirectory structure
+    fn find_chunk_file(&self, meta: &ChunkMeta) -> Option<PathBuf> {
+        // Try subdirectory first (if configured)
+        if self.chunks_per_directory > 0 {
+            let subdir_path = self.chunks_dir.join(meta.relative_path(self.chunks_per_directory));
+            if subdir_path.exists() {
+                return Some(subdir_path);
+            }
+        }
+        // Fall back to flat structure
+        let flat_path = self.chunks_dir.join(meta.filename());
+        if flat_path.exists() {
+            return Some(flat_path);
+        }
+        None
+    }
+
+    /// Recursively scan chunks directory for .bin files
+    fn scan_chunks_directory(&mut self, dir: &Path) -> Result<()> {
+        if !dir.exists() {
+            return Ok(());
+        }
+
+        for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let path = entry.path();
-            if path.extension().map_or(false, |e| e == "bin") {
+
+            if path.is_dir() {
+                // Recursively scan subdirectories
+                self.scan_chunks_directory(&path)?;
+            } else if path.extension().map_or(false, |e| e == "bin") {
                 if let Some(filename) = path.file_name().and_then(|n| n.to_str()) {
                     // Parse filename: NNNNNN_SSSSSSSSSSS-EEEEEEEEEEE.bin
                     if let Some(info) = self.parse_chunk_filename(filename, &path) {
@@ -722,6 +765,7 @@ mod tests {
                 end_sector: 999,
                 device_total_sectors: Some(1000),
             },
+            chunks_per_directory: 0,
         }
     }
 

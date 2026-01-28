@@ -37,6 +37,12 @@ bad_sector_fill = 0x00
 # Create sparse file for final image (holes for unread areas)
 sparse_output = false
 
+# Maximum chunks per subdirectory (default: 1000)
+# Chunks are organized into subdirectories like "000000-000999/", "001000-001999/"
+# This prevents filesystem issues with thousands of files in one directory
+# Set to 0 to disable subdirectories (all chunks in one directory)
+chunks_per_directory = 1000
+
 [power]
 # Enable USB power cycling for stuck controllers
 enabled = true

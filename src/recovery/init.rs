@@ -138,6 +138,7 @@ pub fn init_session(options: InitOptions) -> Result<InitResult> {
             sectors_per_chunk: options.sectors_per_chunk,
             bad_sector_fill: 0x00,
             sparse_output: false,
+            chunks_per_directory: 1000, // Default: organize chunks into subdirectories
         },
         power: PowerConfig {
             enabled: options.usb_hub.is_some(),

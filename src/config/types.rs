@@ -96,10 +96,18 @@ pub struct OutputConfig {
     /// Generate sparse file for final image
     #[serde(default)]
     pub sparse_output: bool,
+
+    /// Maximum chunks per subdirectory (default: 1000, 0 = all in one directory)
+    #[serde(default = "default_chunks_per_directory")]
+    pub chunks_per_directory: u32,
 }
 
 fn default_sectors_per_chunk() -> u64 {
     200_000
+}
+
+fn default_chunks_per_directory() -> u32 {
+    1000
 }
 
 /// Power control configuration

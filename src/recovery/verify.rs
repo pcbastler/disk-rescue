@@ -10,7 +10,7 @@ use std::io::Read;
 use std::path::Path;
 use tracing::{debug, info, warn};
 
-use crate::chunk::{ChunkMeta, ChunkStatus};
+use crate::chunk::{ChunkMeta, chunk_relative_path};
 use crate::recovery::RecoveryState;
 
 /// Result of verifying a single chunk
@@ -152,12 +152,21 @@ fn verify_single_chunk(
         .min(state.total_sectors.saturating_sub(1));
     let expected_size = (end_sector - start_sector + 1) * state.sector_size as u64;
 
-    // Find chunk file
-    let chunk_filename = format!(
-        "{:06}_{:011}-{:011}.bin",
-        chunk_id, start_sector, end_sector
+    // Get chunks_per_directory from config
+    let chunks_per_directory = state
+        .config_snapshot
+        .as_ref()
+        .map(|c| c.output.chunks_per_directory)
+        .unwrap_or(0);
+
+    // Find chunk file (check both subdirectory and flat structure)
+    let chunk_path = find_chunk_file(
+        chunks_dir,
+        chunk_id,
+        start_sector,
+        end_sector,
+        chunks_per_directory,
     );
-    let chunk_path = chunks_dir.join(&chunk_filename);
 
     // Load metadata
     let meta_path = meta_dir.join(format!("{:06}.json", chunk_id));
@@ -169,18 +178,21 @@ fn verify_single_chunk(
     };
 
     // Check if file exists
-    if !chunk_path.exists() {
-        debug!("Chunk {} missing: {:?}", chunk_id, chunk_path);
-        return Ok(ChunkVerifyResult {
-            chunk_id,
-            exists: false,
-            size_ok: false,
-            expected_size,
-            actual_size: None,
-            checksum: None,
-            checksum_match: None,
-        });
-    }
+    let chunk_path = match chunk_path {
+        Some(path) if path.exists() => path,
+        _ => {
+            debug!("Chunk {} missing", chunk_id);
+            return Ok(ChunkVerifyResult {
+                chunk_id,
+                exists: false,
+                size_ok: false,
+                expected_size,
+                actual_size: None,
+                checksum: None,
+                checksum_match: None,
+            });
+        }
+    };
 
     // Check file size
     let file_meta = fs::metadata(&chunk_path)?;
@@ -234,6 +246,36 @@ fn verify_single_chunk(
         checksum: Some(checksum),
         checksum_match,
     })
+}
+
+/// Find chunk file, checking both subdirectory structure and flat structure
+fn find_chunk_file(
+    chunks_dir: &Path,
+    chunk_id: u32,
+    start_sector: u64,
+    end_sector: u64,
+    chunks_per_directory: u32,
+) -> Option<std::path::PathBuf> {
+    // Check subdirectory path first (if configured)
+    if chunks_per_directory > 0 {
+        let relative = chunk_relative_path(chunk_id, start_sector, end_sector, chunks_per_directory);
+        let subdir_path = chunks_dir.join(&relative);
+        if subdir_path.exists() {
+            return Some(subdir_path);
+        }
+    }
+
+    // Fall back to flat structure
+    let flat_filename = format!(
+        "{:06}_{:011}-{:011}.bin",
+        chunk_id, start_sector, end_sector
+    );
+    let flat_path = chunks_dir.join(&flat_filename);
+    if flat_path.exists() {
+        return Some(flat_path);
+    }
+
+    None
 }
 
 /// Compute SHA256 of a file

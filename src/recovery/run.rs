@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
 
-use crate::chunk::{ChunkMeta, ChunkStatus, UncertainSector};
+use crate::chunk::{ChunkMeta, ChunkStatus, UncertainSector, chunk_relative_path};
 use crate::config::{PassConfig, ReadMode, TimingConfig, RecoveryConfig, PowerConfig};
 use crate::device::{SectorReader, SectorReadResult};
 use crate::logging::{ForensicEvent, ForensicLogger, SessionOutcome};
@@ -1328,12 +1328,24 @@ fn process_chunk_with_merge(
         status = if is_complete { ChunkStatus::Complete } else { ChunkStatus::Partial };
         debug!("Dry run: would write {} bytes for chunk {}", data.len(), chunk_id);
     } else {
-        // Write chunk file
-        let chunk_filename = format!(
-            "{:06}_{:011}-{:011}.bin",
-            chunk_id, start_sector, end_sector
-        );
-        let chunk_path = chunks_dir.join(&chunk_filename);
+        // Get chunks_per_directory from config
+        let chunks_per_directory = state
+            .config_snapshot
+            .as_ref()
+            .map(|c| c.output.chunks_per_directory)
+            .unwrap_or(0);
+
+        // Calculate chunk path (with subdirectory if configured)
+        let chunk_relative = chunk_relative_path(chunk_id, start_sector, end_sector, chunks_per_directory);
+        let chunk_path = chunks_dir.join(&chunk_relative);
+
+        // Create subdirectory if needed
+        if chunks_per_directory > 0 {
+            if let Some(parent) = chunk_path.parent() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("Failed to create chunk subdirectory: {:?}", parent))?;
+            }
+        }
 
         // Only write if we have complete data, or if no file exists yet
         let should_write = if chunk_path.exists() {
@@ -1498,6 +1510,13 @@ fn determine_chunks_for_pass(
     let meta_dir = options.output_dir.join("meta");
     let chunks_dir = options.output_dir.join("chunks");
 
+    // Get chunks_per_directory from config
+    let chunks_per_directory = state
+        .config_snapshot
+        .as_ref()
+        .map(|c| c.output.chunks_per_directory)
+        .unwrap_or(0);
+
     // Use selector to get chunks
     let mut chunks = selector.select_chunks(state.total_chunks, &meta_dir)?;
 
@@ -1513,20 +1532,26 @@ fn determine_chunks_for_pass(
                         // Verify actual file size
                         let expected_sectors = meta.end_sector - meta.start_sector + 1;
                         let expected_bytes = expected_sectors * state.sector_size as u64;
-                        let chunk_filename = format!(
-                            "{:06}_{:011}-{:011}.bin",
-                            chunk_id, meta.start_sector, meta.end_sector
-                        );
-                        let chunk_path = chunks_dir.join(&chunk_filename);
 
-                        if let Ok(file_meta) = fs::metadata(&chunk_path) {
-                            if file_meta.len() == expected_bytes {
-                                return false;
+                        // Try to find chunk file (check both subdirectory and flat structure)
+                        let chunk_path = find_chunk_path(
+                            &chunks_dir,
+                            chunk_id,
+                            meta.start_sector,
+                            meta.end_sector,
+                            chunks_per_directory,
+                        );
+
+                        if let Some(path) = chunk_path {
+                            if let Ok(file_meta) = fs::metadata(&path) {
+                                if file_meta.len() == expected_bytes {
+                                    return false;
+                                }
+                                warn!(
+                                    "Chunk {} marked complete but file size mismatch ({} vs {} expected)",
+                                    chunk_id, file_meta.len(), expected_bytes
+                                );
                             }
-                            warn!(
-                                "Chunk {} marked complete but file size mismatch ({} vs {} expected)",
-                                chunk_id, file_meta.len(), expected_bytes
-                            );
                         }
                     }
                 }
@@ -1576,6 +1601,13 @@ fn determine_chunks(state: &RecoveryState, options: &RunOptions) -> Result<Vec<u
         let chunks_dir = options.output_dir.join("chunks");
         let original_count = chunks.len();
 
+        // Get chunks_per_directory from config
+        let chunks_per_directory = state
+            .config_snapshot
+            .as_ref()
+            .map(|c| c.output.chunks_per_directory)
+            .unwrap_or(0);
+
         chunks.retain(|&chunk_id| {
             let meta_path = meta_dir.join(format!("{:06}.json", chunk_id));
             if let Ok(content) = fs::read_to_string(&meta_path) {
@@ -1585,23 +1617,29 @@ fn determine_chunks(state: &RecoveryState, options: &RunOptions) -> Result<Vec<u
                         // Verify actual file size
                         let expected_sectors = meta.end_sector - meta.start_sector + 1;
                         let expected_bytes = expected_sectors * state.sector_size as u64;
-                        let chunk_filename = format!(
-                            "{:06}_{:011}-{:011}.bin",
-                            chunk_id, meta.start_sector, meta.end_sector
-                        );
-                        let chunk_path = chunks_dir.join(&chunk_filename);
 
-                        if let Ok(file_meta) = fs::metadata(&chunk_path) {
-                            if file_meta.len() == expected_bytes {
-                                // File size matches, skip this chunk
-                                return false;
-                            } else {
-                                // File size mismatch - need to retry
-                                warn!(
-                                    "Chunk {} marked complete but file size mismatch ({} vs {} expected) - will retry",
-                                    chunk_id, file_meta.len(), expected_bytes
-                                );
-                                return true;
+                        // Try to find chunk file (check both subdirectory and flat structure)
+                        let chunk_path = find_chunk_path(
+                            &chunks_dir,
+                            chunk_id,
+                            meta.start_sector,
+                            meta.end_sector,
+                            chunks_per_directory,
+                        );
+
+                        if let Some(path) = chunk_path {
+                            if let Ok(file_meta) = fs::metadata(&path) {
+                                if file_meta.len() == expected_bytes {
+                                    // File size matches, skip this chunk
+                                    return false;
+                                } else {
+                                    // File size mismatch - need to retry
+                                    warn!(
+                                        "Chunk {} marked complete but file size mismatch ({} vs {} expected) - will retry",
+                                        chunk_id, file_meta.len(), expected_bytes
+                                    );
+                                    return true;
+                                }
                             }
                         }
                     }
@@ -1625,6 +1663,45 @@ fn determine_chunks(state: &RecoveryState, options: &RunOptions) -> Result<Vec<u
     }
 
     Ok(chunks)
+}
+
+/// Find chunk file, checking both subdirectory structure and flat structure
+///
+/// Returns the first existing path, preferring subdirectory if chunks_per_directory > 0
+fn find_chunk_path(
+    chunks_dir: &Path,
+    chunk_id: u32,
+    start_sector: u64,
+    end_sector: u64,
+    chunks_per_directory: u32,
+) -> Option<PathBuf> {
+    // Calculate both possible paths
+    let relative = chunk_relative_path(chunk_id, start_sector, end_sector, chunks_per_directory);
+    let subdir_path = chunks_dir.join(&relative);
+
+    // If using subdirectories, check that path first
+    if chunks_per_directory > 0 && subdir_path.exists() {
+        return Some(subdir_path);
+    }
+
+    // Fall back to flat structure (for backward compatibility)
+    let flat_filename = format!(
+        "{:06}_{:011}-{:011}.bin",
+        chunk_id, start_sector, end_sector
+    );
+    let flat_path = chunks_dir.join(&flat_filename);
+    if flat_path.exists() {
+        return Some(flat_path);
+    }
+
+    // If chunks_per_directory > 0 but file doesn't exist yet, return the subdirectory path
+    // (this is where new files should be written)
+    if chunks_per_directory > 0 {
+        return Some(subdir_path);
+    }
+
+    // Return flat path as default for new files when chunks_per_directory = 0
+    Some(flat_path)
 }
 
 /// Print a summary of the recovery run

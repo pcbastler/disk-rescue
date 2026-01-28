@@ -19,6 +19,7 @@ pub fn default_config() -> Config {
             sectors_per_chunk: 200_000,
             bad_sector_fill: 0x00,
             sparse_output: false,
+            chunks_per_directory: 1000,
         },
         power: PowerConfig::default(),
         timing: TimingConfig::default(),
