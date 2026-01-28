@@ -581,15 +581,59 @@ pub struct LiveProgress {
     pub chunks_complete: u32,
     pub chunks_partial: u32,
     pub chunks_failed: u32,
+    pub total_chunks: u32,
     pub sectors_read: u64,
+    pub sectors_failed: u64,
+    pub total_sectors: u64,
     pub bytes_written: u64,
+    pub total_bytes: u64,
     pub elapsed_secs: f64,
+}
+
+/// State for incremental map updates
+pub struct LiveMapState {
+    /// Previous chunk statuses (to detect changes)
+    prev_statuses: Vec<ChunkStatus>,
+    /// Previous current chunk (to revert animation)
+    prev_current: Option<u32>,
+    /// Map layout
+    cols: usize,
+    rows: usize,
+    chunks_per_cell: usize,
+    /// Total chunks
+    total: usize,
+    /// Whether initial draw has been done
+    initialized: bool,
+    /// Header row count (for calculating map start row)
+    header_rows: usize,
+}
+
+impl LiveMapState {
+    pub fn new(total_chunks: u32) -> Self {
+        Self {
+            prev_statuses: vec![ChunkStatus::Pending; total_chunks as usize],
+            prev_current: None,
+            cols: 0,
+            rows: 0,
+            chunks_per_cell: 1,
+            total: total_chunks as usize,
+            initialized: false,
+            header_rows: 4, // header + speed + separator + empty
+        }
+    }
+
+    /// Initialize with existing statuses
+    pub fn with_statuses(total_chunks: u32, statuses: &[ChunkStatus]) -> Self {
+        let mut state = Self::new(total_chunks);
+        state.prev_statuses = statuses.to_vec();
+        state
+    }
 }
 
 /// Print 2D chunk map with live updates during recovery
 ///
-/// This version clears the screen and shows the current processing chunk
-/// with a rotating animation symbol.
+/// This version uses incremental updates - only redraws cells that changed.
+/// Much faster than redrawing the entire screen each frame.
 ///
 /// Uses in-memory chunk_statuses instead of reading from disk for performance.
 pub fn print_chunk_map_live(
@@ -599,18 +643,9 @@ pub fn print_chunk_map_live(
     current_chunk: Option<u32>,
     animation_frame: usize,
     progress: &LiveProgress,
+    map_state: &mut LiveMapState,
 ) -> Result<()> {
-    // Convert ChunkStatus slice to ChunkInfo (simplified - no damage % tracking for live view)
-    let chunk_data: Vec<ChunkInfo> = chunk_statuses.iter().map(|status| {
-        ChunkInfo {
-            status: *status,
-            damage_percent: match status {
-                ChunkStatus::Failed => 100.0,
-                ChunkStatus::Partial => 50.0,
-                _ => 0.0,
-            },
-        }
-    }).collect();
+    use std::io::Write;
 
     // Get terminal size
     let (term_width, term_height) = get_terminal_size();
@@ -624,73 +659,283 @@ pub fn print_chunk_map_live(
     let total = total_chunks as usize;
     let (cols, rows, chunks_per_cell) = calculate_map_dimensions(total, map_width, map_height);
 
-    // Clear screen and move cursor to top
-    print!("\x1b[2J\x1b[H");
+    // Check if we need a full redraw (first time or layout changed)
+    let needs_full_redraw = !map_state.initialized
+        || map_state.cols != cols
+        || map_state.rows != rows
+        || map_state.chunks_per_cell != chunks_per_cell;
 
-    // Print header
-    println!("{}Chunk Map{} - {} | {} chunks (1:{} scale)",
-        CYAN, RESET, device_name, total, chunks_per_cell);
+    if needs_full_redraw {
+        // Save layout
+        map_state.cols = cols;
+        map_state.rows = rows;
+        map_state.chunks_per_cell = chunks_per_cell;
+        map_state.total = total;
+        map_state.initialized = true;
 
-    // Print speed stats
-    let speed_str = if progress.elapsed_secs > 0.1 {
+        // Clear screen and draw everything
+        print!("\x1b[2J\x1b[H");
+
+        // Print header
+        println!("{}Chunk Map{} - {} | {} chunks (1:{} scale)",
+            CYAN, RESET, device_name, total, chunks_per_cell);
+
+        // Print speed stats (will be updated incrementally)
+        let speed_str = format_speed_line(progress);
+        println!("{}", speed_str);
+        println!("{}", "─".repeat((cols * 2).min(term_width - 2)));
+
+        // Print map rows
+        for row in 0..rows {
+            for col in 0..cols {
+                let start_chunk = (row * cols + col) * chunks_per_cell;
+                let end_chunk = (start_chunk + chunks_per_cell).min(total);
+
+                if start_chunk >= total {
+                    print!("  ");
+                    continue;
+                }
+
+                // Check if current chunk is in this cell
+                let is_current = current_chunk.map_or(false, |c| {
+                    let c = c as usize;
+                    c >= start_chunk && c < end_chunk
+                });
+
+                if is_current {
+                    let sym = SYM_PROCESSING[animation_frame % 4];
+                    print!("{}{}{} ", CYAN, sym, RESET);
+                } else {
+                    let cell_info = aggregate_chunk_statuses(chunk_statuses, start_chunk, end_chunk);
+                    let (symbol, color) = get_status_display(&cell_info);
+                    print!("{}{}{} ", color, symbol, RESET);
+                }
+            }
+            println!();
+        }
+
+        // Print stats line
+        println!("{}", "─".repeat((cols * 2).min(term_width - 2)));
+        print_stats_line(progress, current_chunk, term_width);
+
+        // Save state
+        map_state.prev_statuses = chunk_statuses.to_vec();
+        map_state.prev_current = current_chunk;
+
+        std::io::stdout().flush().ok();
+        return Ok(());
+    }
+
+    // Incremental update - only update changed cells
+
+    // 1. Update speed line (row 2)
+    print!("\x1b[2;1H\x1b[K");  // Move to row 2, clear line
+    print!("{}", format_speed_line(progress));
+
+    // 2. Revert previous current chunk cell (if it changed)
+    if map_state.prev_current != current_chunk {
+        if let Some(prev_chunk) = map_state.prev_current {
+            let prev_chunk = prev_chunk as usize;
+            if prev_chunk < total {
+                let cell_idx = prev_chunk / chunks_per_cell;
+                let row = cell_idx / cols;
+                let col = cell_idx % cols;
+                let term_row = map_state.header_rows + row;
+                let term_col = col * 2 + 1;  // Each cell is 2 chars wide
+
+                let start_chunk = cell_idx * chunks_per_cell;
+                let end_chunk = (start_chunk + chunks_per_cell).min(total);
+                let cell_info = aggregate_chunk_statuses(chunk_statuses, start_chunk, end_chunk);
+                let (symbol, color) = get_status_display(&cell_info);
+
+                print!("\x1b[{};{}H{}{}{} ", term_row, term_col, color, symbol, RESET);
+            }
+        }
+    }
+
+    // 3. Update current chunk cell with animation
+    if let Some(curr_chunk) = current_chunk {
+        let curr_chunk = curr_chunk as usize;
+        if curr_chunk < total {
+            let cell_idx = curr_chunk / chunks_per_cell;
+            let row = cell_idx / cols;
+            let col = cell_idx % cols;
+            let term_row = map_state.header_rows + row;
+            let term_col = col * 2 + 1;
+
+            let sym = SYM_PROCESSING[animation_frame % 4];
+            print!("\x1b[{};{}H{}{}{} ", term_row, term_col, CYAN, sym, RESET);
+        }
+    }
+
+    // 4. Update any cells whose status changed
+    for (chunk_idx, new_status) in chunk_statuses.iter().enumerate() {
+        let old_status = map_state.prev_statuses.get(chunk_idx).unwrap_or(&ChunkStatus::Pending);
+        if new_status != old_status {
+            // Skip if this is the current chunk (already showing animation)
+            if current_chunk.map_or(false, |c| {
+                let cell_start = (chunk_idx / chunks_per_cell) * chunks_per_cell;
+                let cell_end = cell_start + chunks_per_cell;
+                (c as usize) >= cell_start && (c as usize) < cell_end
+            }) {
+                continue;
+            }
+
+            let cell_idx = chunk_idx / chunks_per_cell;
+            let row = cell_idx / cols;
+            let col = cell_idx % cols;
+            let term_row = map_state.header_rows + row;
+            let term_col = col * 2 + 1;
+
+            let start_chunk = cell_idx * chunks_per_cell;
+            let end_chunk = (start_chunk + chunks_per_cell).min(total);
+            let cell_info = aggregate_chunk_statuses(chunk_statuses, start_chunk, end_chunk);
+            let (symbol, color) = get_status_display(&cell_info);
+
+            print!("\x1b[{};{}H{}{}{} ", term_row, term_col, color, symbol, RESET);
+        }
+    }
+
+    // 5. Update stats line
+    let stats_row = map_state.header_rows + rows + 1;  // +1 for separator
+    print!("\x1b[{};1H\x1b[K", stats_row);  // Move to stats row, clear line
+    print_stats_line(progress, current_chunk, term_width);
+
+    // Save state
+    map_state.prev_statuses.clear();
+    map_state.prev_statuses.extend_from_slice(chunk_statuses);
+    map_state.prev_current = current_chunk;
+
+    std::io::stdout().flush().ok();
+    Ok(())
+}
+
+/// Format speed line
+fn format_speed_line(progress: &LiveProgress) -> String {
+    if progress.elapsed_secs > 0.1 {
         let chunks_per_sec = progress.chunks_processed as f64 / progress.elapsed_secs;
         let bytes_per_sec = progress.bytes_written as f64 / progress.elapsed_secs;
         let speed = format_byte_speed(bytes_per_sec);
         format!("{:.1} ch/s | {}", chunks_per_sec, speed)
     } else {
         "starting...".to_string()
+    }
+}
+
+/// Print stats line (without newline for incremental updates)
+fn print_stats_line(progress: &LiveProgress, current_chunk: Option<u32>, term_width: usize) {
+    let pending = progress.total_chunks.saturating_sub(progress.chunks_complete + progress.chunks_partial + progress.chunks_failed);
+
+    // Calculate progress percentage
+    let percent = if progress.total_chunks > 0 {
+        (progress.chunks_complete as f64 / progress.total_chunks as f64) * 100.0
+    } else {
+        0.0
     };
-    println!("{}", speed_str);
-    println!("{}", "─".repeat((cols * 2).min(term_width - 2)));
 
-    // Print map rows
-    for row in 0..rows {
-        for col in 0..cols {
-            let start_chunk = (row * cols + col) * chunks_per_cell;
-            let end_chunk = (start_chunk + chunks_per_cell).min(total);
+    // Format data sizes compactly
+    let recovered = format_bytes_compact(progress.bytes_written);
+    let total = format_bytes_compact(progress.total_bytes);
 
-            if start_chunk >= total {
-                print!("  ");
-                continue;
-            }
+    // Compact display format
+    if term_width >= 100 {
+        // Wide terminal: show everything
+        print!(
+            "{:.1}% | {}●{}{} {}○{}{} {}◉{}{} {}◉{}{}  | {}/{} | #{}",
+            percent,
+            GREEN, RESET, progress.chunks_complete,
+            GRAY, RESET, pending,
+            ORANGE, RESET, progress.chunks_partial,
+            RED, RESET, progress.chunks_failed,
+            recovered, total,
+            current_chunk.map_or("--".to_string(), |c| c.to_string())
+        );
+    } else if term_width >= 70 {
+        // Medium terminal: abbreviated
+        print!(
+            "{:.1}% | {}●{}{} {}○{}{} | {}/{}",
+            percent,
+            GREEN, RESET, progress.chunks_complete,
+            GRAY, RESET, pending,
+            recovered, total
+        );
+    } else {
+        // Narrow terminal: minimal
+        print!(
+            "{:.1}% | {}●{}{} {}○{}{}",
+            percent,
+            GREEN, RESET, progress.chunks_complete,
+            GRAY, RESET, pending
+        );
+    }
+}
 
-            // Check if current chunk is in this cell
-            let is_current = current_chunk.map_or(false, |c| {
-                let c = c as usize;
-                c >= start_chunk && c < end_chunk
-            });
+/// Format bytes in compact form
+fn format_bytes_compact(bytes: u64) -> String {
+    if bytes >= 1_000_000_000_000 {
+        format!("{:.1}T", bytes as f64 / 1_000_000_000_000.0)
+    } else if bytes >= 1_000_000_000 {
+        format!("{:.1}G", bytes as f64 / 1_000_000_000.0)
+    } else if bytes >= 1_000_000 {
+        format!("{:.1}M", bytes as f64 / 1_000_000.0)
+    } else if bytes >= 1_000 {
+        format!("{:.0}K", bytes as f64 / 1_000.0)
+    } else {
+        format!("{}B", bytes)
+    }
+}
 
-            if is_current {
-                // Show rotating processing symbol
-                let sym = SYM_PROCESSING[animation_frame % 4];
-                print!("{}{}{} ", CYAN, sym, RESET);
-            } else {
-                // Aggregate chunks for this cell
-                let cell_info = aggregate_chunks(&chunk_data, start_chunk, end_chunk);
-                let (symbol, color) = get_cell_display(&cell_info);
-                print!("{}{}{} ", color, symbol, RESET);
-            }
-        }
-        println!();
+/// Aggregate chunk statuses for a cell (simplified version using ChunkStatus directly)
+fn aggregate_chunk_statuses(statuses: &[ChunkStatus], start: usize, end: usize) -> ChunkStatus {
+    if start >= statuses.len() {
+        return ChunkStatus::Pending;
     }
 
-    // Print compact stats line
-    let pending = total_chunks.saturating_sub(progress.chunks_processed + progress.chunks_complete);
-    println!("{}", "─".repeat((cols * 2).min(term_width - 2)));
-    println!(
-        "{}●{} {}  {}○{} {}  {}◉{} {}  {}◉{} {}  | Processing: {}",
-        GREEN, RESET, progress.chunks_complete,
-        GRAY, RESET, pending,
-        ORANGE, RESET, progress.chunks_partial,
-        RED, RESET, progress.chunks_failed,
-        current_chunk.map_or("--".to_string(), |c| format!("#{}", c))
-    );
+    let end = end.min(statuses.len());
+    let chunks = &statuses[start..end];
 
-    // Flush stdout
-    use std::io::Write;
-    std::io::stdout().flush().ok();
+    if chunks.is_empty() {
+        return ChunkStatus::Pending;
+    }
 
-    Ok(())
+    // Priority: InProgress > Failed > Partial > Pending > Complete
+    let mut has_in_progress = false;
+    let mut has_failed = false;
+    let mut has_partial = false;
+    let mut has_pending = false;
+
+    for status in chunks {
+        match status {
+            ChunkStatus::InProgress => has_in_progress = true,
+            ChunkStatus::Failed => has_failed = true,
+            ChunkStatus::Partial => has_partial = true,
+            ChunkStatus::Pending => has_pending = true,
+            ChunkStatus::Complete => {}
+        }
+    }
+
+    if has_in_progress {
+        ChunkStatus::InProgress
+    } else if has_failed {
+        ChunkStatus::Failed
+    } else if has_partial {
+        ChunkStatus::Partial
+    } else if has_pending {
+        ChunkStatus::Pending
+    } else {
+        ChunkStatus::Complete
+    }
+}
+
+/// Get display symbol and color for a chunk status
+fn get_status_display(status: &ChunkStatus) -> (&'static str, &'static str) {
+    match status {
+        ChunkStatus::Complete => (SYM_COMPLETE, GREEN),
+        ChunkStatus::Pending => (SYM_PENDING, GRAY),
+        ChunkStatus::InProgress => (SYM_PROCESSING[0], CYAN),
+        ChunkStatus::Partial => (SYM_DAMAGED, ORANGE),
+        ChunkStatus::Failed => (SYM_DAMAGED, RED),
+    }
 }
 
 /// Format bytes per second with adaptive units

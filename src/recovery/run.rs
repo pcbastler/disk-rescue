@@ -29,7 +29,7 @@ use crate::recovery::chunk_processor::{
 use crate::recovery::chunk_selection::{
     SelectionOptions, select_chunks_for_pass,
 };
-use crate::recovery::status::print_chunk_map_live;
+use crate::recovery::status::{print_chunk_map_live, LiveMapState};
 
 /// Options for running recovery
 pub struct RunOptions {
@@ -220,6 +220,9 @@ pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
         .map(|d| d.path.to_string_lossy().to_string())
         .unwrap_or_else(|| "Unknown".to_string());
 
+    // Initialize map state for incremental updates
+    let mut map_state = LiveMapState::with_statuses(state.total_chunks, &chunk_statuses);
+
     // Main processing loop
     for chunk_id in chunks_to_process {
         // Update display based on mode
@@ -229,8 +232,12 @@ pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
                 chunks_complete: result.chunks_complete,
                 chunks_partial: result.chunks_partial,
                 chunks_failed: result.chunks_failed,
+                total_chunks: state.total_chunks,
                 sectors_read: result.sectors_read,
+                sectors_failed: result.sectors_failed,
+                total_sectors: state.total_sectors,
                 bytes_written: result.bytes_written,
+                total_bytes: state.total_sectors * state.sector_size as u64,
                 elapsed_secs: start_time.elapsed().as_secs_f64(),
             };
             if let Err(e) = print_chunk_map_live(
@@ -240,6 +247,7 @@ pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
                 Some(chunk_id),
                 animation_frame,
                 &live_progress,
+                &mut map_state,
             ) {
                 warn!("Failed to update map display: {}", e);
             }
@@ -356,8 +364,12 @@ pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
             chunks_complete: result.chunks_complete,
             chunks_partial: result.chunks_partial,
             chunks_failed: result.chunks_failed,
+            total_chunks: state.total_chunks,
             sectors_read: result.sectors_read,
+            sectors_failed: result.sectors_failed,
+            total_sectors: state.total_sectors,
             bytes_written: result.bytes_written,
+            total_bytes: state.total_sectors * state.sector_size as u64,
             elapsed_secs: start_time.elapsed().as_secs_f64(),
         };
         let _ = print_chunk_map_live(
@@ -367,6 +379,7 @@ pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
             None,
             0,
             &live_progress,
+            &mut map_state,
         );
         println!("\n{}Recovery complete!{}", "\x1b[32m", "\x1b[0m");
     } else {
