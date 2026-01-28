@@ -479,7 +479,7 @@ fn update_result_from_chunk(
 
     if is_status_improved(previous_status, chunk_result.status) {
         result.chunks_improved += 1;
-        info!(
+        debug!(
             "Chunk {} improved: {:?} -> {:?}",
             chunk_id, previous_status, chunk_result.status
         );
