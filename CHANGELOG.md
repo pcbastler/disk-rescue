@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Gitea Actions workflows for CI, releases, and auto-changelog
 
 ### Changed
+- Update the `partitions` command to use the device from the session directory if no `--device` is specified, improving usability by reducing the need for redundant command-line arguments.
 - All session commands accept optional directory argument for easier workflow
 
 ### Fixed
