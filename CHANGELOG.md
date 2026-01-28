@@ -29,6 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Gitea Actions workflows for CI, releases, and auto-changelog
 
 ### Changed
+- Refactor `run.rs` into a modular chunk processing structure, enhancing the maintainability and flexibility of the recovery process.
+- Change the log level of improved chunk processing details from **info** to **debug**, reducing verbosity for standard operation logs.
 - Refactor `main.rs` into a modular CLI and command structure, enhancing maintainability and scalability of the codebase.
 - Update the `info` command to use the device from the session directory if no `--device` is specified, enhancing usability by reducing the need for redundant command-line arguments.
 - Update the `partitions` command to use the device from the session directory if no `--device` is specified, improving usability by reducing the need for redundant command-line arguments.
