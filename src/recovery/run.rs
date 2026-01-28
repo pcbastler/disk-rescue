@@ -11,18 +11,19 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
 
-use crate::chunk::{ChunkMeta, ChunkStatus};
-use crate::config::{PassConfig, ReadMode};
-use crate::device::SectorReader;
+use crate::chunk::{ChunkMeta, ChunkStatus, UncertainSector};
+use crate::config::{PassConfig, ReadMode, TimingConfig, RecoveryConfig};
+use crate::device::{SectorReader, SectorReadResult};
 use crate::logging::{ForensicEvent, ForensicLogger, SessionOutcome};
 use crate::recovery::{
     load_session, RecoveryState, RecoveryStats,
     PassHistory, PassRun, ChunkSelector, MergeStrategy,
     default_passes, merge_chunk_data, merge_chunk_meta,
     load_or_create_chunk_meta, save_chunk_meta,
+    VariantStore,
 };
 
 /// Options for running recovery
@@ -51,6 +52,10 @@ pub struct RunOptions {
     pub merge_strategy: MergeStrategy,
     /// Fill byte for unreadable sectors (default: 0x00)
     pub fill_byte: u8,
+    /// Timing configuration (timeouts)
+    pub timing: TimingConfig,
+    /// Recovery configuration (consistency checking)
+    pub recovery_config: RecoveryConfig,
 }
 
 /// Result of a recovery run
@@ -190,6 +195,19 @@ pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
 
     info!("Processing {} chunks in pass {}", chunks_to_process.len(), pass_number);
 
+    // Initialize variant store if consistency checking or save_variants is enabled
+    let mut variant_store = if pass_config.consistency_check || options.recovery_config.save_variants {
+        match VariantStore::open(&options.output_dir) {
+            Ok(store) => Some(store),
+            Err(e) => {
+                warn!("Failed to open variant store: {}", e);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     // Set up progress bar
     let progress = ProgressBar::new(chunks_to_process.len() as u64);
     progress.set_style(
@@ -253,6 +271,10 @@ pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
             options.merge_strategy,
             &existing_meta,
             options.fill_byte,
+            &options.timing,
+            &options.recovery_config,
+            pass_config.consistency_check,
+            &mut variant_store,
         ) {
             Ok(chunk_result) => {
                 result.chunks_processed += 1;
@@ -310,6 +332,23 @@ pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
     progress.finish_with_message("Complete");
 
     result.duration = start_time.elapsed();
+
+    // Save variant store index
+    if let Some(ref mut store) = variant_store {
+        if let Err(e) = store.save_index() {
+            warn!("Failed to save variant store index: {}", e);
+        } else {
+            let stats = store.statistics();
+            if stats.total_sectors > 0 {
+                info!(
+                    "Variant store: {} sectors, {} total variants, {:.0}% avg confidence",
+                    stats.total_sectors,
+                    stats.total_variants,
+                    stats.average_confidence * 100.0
+                );
+            }
+        }
+    }
 
     // Log pass end
     logger.log(ForensicEvent::PassEnd {
@@ -390,6 +429,147 @@ struct ChunkProcessResult {
     checksum: Option<String>,
 }
 
+/// Result of reading a sector with consistency checking
+#[derive(Debug)]
+struct ConsistencyReadResult {
+    /// The chosen data for this sector
+    data: Vec<u8>,
+    /// Whether the sector was successfully read
+    success: bool,
+    /// Confidence level (0.0 - 1.0)
+    confidence: f32,
+    /// Number of unique variants seen
+    variants_count: u8,
+    /// All variants if they differed
+    variants: Option<Vec<Vec<u8>>>,
+}
+
+/// Read a single sector with timeout
+fn read_sector_with_timeout(
+    reader: &mut SectorReader,
+    sector: u64,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    match reader.read_sectors_with_timeout(sector, 1, timeout) {
+        SectorReadResult::Ok(data) => Ok(data),
+        SectorReadResult::Timeout => bail!("Read timeout for sector {}", sector),
+        SectorReadResult::IoError(e) => bail!("I/O error reading sector {}: {}", sector, e),
+        SectorReadResult::DeviceLost => bail!("Device lost while reading sector {}", sector),
+    }
+}
+
+/// Read a sector with consistency checking
+///
+/// Reads the sector multiple times and compares results.
+/// If all reads match, returns high confidence.
+/// If reads differ, stores variants and returns lower confidence.
+fn read_sector_with_consistency(
+    reader: &mut SectorReader,
+    sector: u64,
+    timeout: Duration,
+    consistency_reads: u8,
+    variant_store: &mut Option<&mut VariantStore>,
+    pass_number: u8,
+) -> ConsistencyReadResult {
+    let mut reads: Vec<Vec<u8>> = Vec::new();
+    let mut read_times: Vec<u64> = Vec::new();
+
+    // Perform multiple reads
+    for attempt in 0..consistency_reads {
+        let read_start = Instant::now();
+        match reader.read_sectors_with_timeout(sector, 1, timeout) {
+            SectorReadResult::Ok(data) => {
+                read_times.push(read_start.elapsed().as_millis() as u64);
+                reads.push(data);
+            }
+            SectorReadResult::Timeout => {
+                debug!("Consistency read {} for sector {} timed out", attempt + 1, sector);
+                read_times.push(timeout.as_millis() as u64);
+            }
+            SectorReadResult::IoError(e) => {
+                debug!("Consistency read {} for sector {} failed: {}", attempt + 1, sector, e);
+            }
+            SectorReadResult::DeviceLost => {
+                warn!("Device lost during consistency read for sector {}", sector);
+                break;
+            }
+        }
+    }
+
+    if reads.is_empty() {
+        // All reads failed
+        return ConsistencyReadResult {
+            data: Vec::new(),
+            success: false,
+            confidence: 0.0,
+            variants_count: 0,
+            variants: None,
+        };
+    }
+
+    // Count unique variants
+    let mut unique_variants: Vec<Vec<u8>> = Vec::new();
+    let mut variant_counts: Vec<u32> = Vec::new();
+
+    for read_data in &reads {
+        if let Some(idx) = unique_variants.iter().position(|v| v == read_data) {
+            variant_counts[idx] += 1;
+        } else {
+            unique_variants.push(read_data.clone());
+            variant_counts.push(1);
+        }
+    }
+
+    // Calculate confidence based on most common variant
+    let total_reads = reads.len() as f32;
+    let max_count = *variant_counts.iter().max().unwrap_or(&0);
+    let confidence = max_count as f32 / total_reads;
+
+    // Choose the most common variant
+    let best_variant_idx = variant_counts.iter()
+        .enumerate()
+        .max_by_key(|(_, &count)| count)
+        .map(|(idx, _)| idx)
+        .unwrap_or(0);
+    let chosen_data = unique_variants[best_variant_idx].clone();
+
+    // Store variants if there are multiple unique readings
+    if unique_variants.len() > 1 {
+        debug!(
+            "Sector {} has {} variants (confidence: {:.1}%)",
+            sector, unique_variants.len(), confidence * 100.0
+        );
+
+        // Store each variant
+        if let Some(store) = variant_store {
+            for (idx, variant_data) in unique_variants.iter().enumerate() {
+                let read_duration_ms = read_times.get(idx).copied().unwrap_or(0);
+                if let Err(e) = store.store_variant(
+                    sector,
+                    variant_data,
+                    pass_number,
+                    read_duration_ms,
+                    0, // retries
+                ) {
+                    warn!("Failed to store variant for sector {}: {}", sector, e);
+                }
+            }
+        }
+    }
+
+    ConsistencyReadResult {
+        data: chosen_data,
+        success: true,
+        confidence,
+        variants_count: unique_variants.len() as u8,
+        variants: if unique_variants.len() > 1 {
+            Some(unique_variants)
+        } else {
+            None
+        },
+    }
+}
+
 /// Process a single chunk with merge support (additive-only updates)
 fn process_chunk_with_merge(
     chunk_id: u32,
@@ -403,6 +583,10 @@ fn process_chunk_with_merge(
     merge_strategy: MergeStrategy,
     existing_meta: &ChunkMeta,
     fill_byte: u8,
+    timing: &TimingConfig,
+    recovery_config: &RecoveryConfig,
+    consistency_check: bool,
+    variant_store: &mut Option<VariantStore>,
 ) -> Result<ChunkProcessResult> {
     // Calculate sector range for this chunk
     let start_sector = chunk_id as u64 * state.sectors_per_chunk;
@@ -424,27 +608,94 @@ fn process_chunk_with_merge(
         timestamp: Utc::now(),
     })?;
 
-    // Try bulk read first (fast path)
+    // Get timeout from config
+    let read_timeout = Duration::from_millis(timing.read_timeout_ms);
+
+    // Track uncertain sectors for consistency checking
+    let mut uncertain_sectors: Vec<UncertainSector> = Vec::new();
+
+    // Try bulk read first (fast path) - with timeout
     let read_start = Instant::now();
-    let read_result = reader.read_sectors_sync(start_sector, sector_count);
+    let read_result = reader.read_sectors_with_timeout(start_sector, sector_count, read_timeout);
     let read_duration_ms = read_start.elapsed().as_millis() as u64;
 
     // Track which sectors actually failed (for metadata)
     let mut failed_sector_list: Vec<u64> = Vec::new();
 
     let (data, sectors_read, sectors_failed) = match read_result {
-        Ok(data) if data.len() as u64 == expected_bytes => {
+        SectorReadResult::Ok(data) if data.len() as u64 == expected_bytes => {
             // Fast path: got all data
-            logger.log(ForensicEvent::ReadSuccess {
-                sector_start: start_sector,
-                sector_count,
-                duration_ms: read_duration_ms,
-                bytes_read: data.len() as u64,
-                timestamp: Utc::now(),
-            })?;
-            (data, sector_count, 0u64)
+            if consistency_check {
+                // Need to verify each sector with consistency checking
+                let mut output = vec![fill_byte; expected_bytes as usize];
+                let mut ok_count = 0u64;
+                let mut fail_count = 0u64;
+
+                info!("Chunk {}: running consistency check ({} reads per sector)",
+                    chunk_id, recovery_config.consistency_reads);
+
+                for sector_idx in 0..sector_count {
+                    let sector = start_sector + sector_idx;
+                    let offset = sector_idx as usize * state.sector_size as usize;
+
+                    let consistency_result = read_sector_with_consistency(
+                        reader,
+                        sector,
+                        read_timeout,
+                        recovery_config.consistency_reads,
+                        &mut variant_store.as_mut(),
+                        pass_number,
+                    );
+
+                    if consistency_result.success {
+                        output[offset..offset + state.sector_size as usize]
+                            .copy_from_slice(&consistency_result.data);
+                        ok_count += 1;
+
+                        // Track uncertain sectors (low confidence)
+                        if consistency_result.confidence < recovery_config.consistency_threshold {
+                            uncertain_sectors.push(UncertainSector {
+                                sector,
+                                confidence: consistency_result.confidence,
+                                variants_saved: consistency_result.variants_count,
+                                chosen_variant: Some(0), // Always choose first/most common
+                            });
+                        }
+                    } else {
+                        failed_sector_list.push(sector);
+                        fail_count += 1;
+                    }
+                }
+
+                logger.log(ForensicEvent::ReadSuccess {
+                    sector_start: start_sector,
+                    sector_count,
+                    duration_ms: read_start.elapsed().as_millis() as u64,
+                    bytes_read: ok_count * state.sector_size as u64,
+                    timestamp: Utc::now(),
+                })?;
+
+                if !uncertain_sectors.is_empty() {
+                    info!(
+                        "Chunk {}: {} sectors with low confidence (< {:.0}%)",
+                        chunk_id, uncertain_sectors.len(), recovery_config.consistency_threshold * 100.0
+                    );
+                }
+
+                (output, ok_count, fail_count)
+            } else {
+                // No consistency check - use bulk data directly
+                logger.log(ForensicEvent::ReadSuccess {
+                    sector_start: start_sector,
+                    sector_count,
+                    duration_ms: read_duration_ms,
+                    bytes_read: data.len() as u64,
+                    timestamp: Utc::now(),
+                })?;
+                (data, sector_count, 0u64)
+            }
         }
-        Ok(partial_data) => {
+        SectorReadResult::Ok(partial_data) => {
             // Partial read - we need to read sector by sector to find exact failures
             warn!(
                 "Chunk {}: bulk read got {} bytes, expected {} - falling back to sector-by-sector",
@@ -461,23 +712,50 @@ fn process_chunk_with_merge(
             output[..partial_data.len()].copy_from_slice(&partial_data);
             ok_count = bulk_sectors as u64;
 
-            // Try to read remaining sectors one by one
+            // Try to read remaining sectors one by one (with timeout)
             for sector_idx in bulk_sectors as u64..sector_count {
                 let sector = start_sector + sector_idx;
                 let offset = sector_idx as usize * state.sector_size as usize;
 
-                match reader.read_sectors_sync(sector, 1) {
-                    Ok(sector_data) if sector_data.len() == state.sector_size as usize => {
-                        // Got this sector
+                if consistency_check {
+                    let consistency_result = read_sector_with_consistency(
+                        reader,
+                        sector,
+                        read_timeout,
+                        recovery_config.consistency_reads,
+                        &mut variant_store.as_mut(),
+                        pass_number,
+                    );
+
+                    if consistency_result.success {
                         output[offset..offset + state.sector_size as usize]
-                            .copy_from_slice(&sector_data);
+                            .copy_from_slice(&consistency_result.data);
                         ok_count += 1;
-                    }
-                    Ok(_) | Err(_) => {
-                        // Failed sector - already filled with fill_byte
+
+                        if consistency_result.confidence < recovery_config.consistency_threshold {
+                            uncertain_sectors.push(UncertainSector {
+                                sector,
+                                confidence: consistency_result.confidence,
+                                variants_saved: consistency_result.variants_count,
+                                chosen_variant: Some(0), // Always choose first/most common
+                            });
+                        }
+                    } else {
                         failed_sector_list.push(sector);
                         fail_count += 1;
-                        debug!("Sector {} failed, filled with 0x{:02X}", sector, fill_byte);
+                    }
+                } else {
+                    match reader.read_sectors_with_timeout(sector, 1, read_timeout) {
+                        SectorReadResult::Ok(sector_data) if sector_data.len() == state.sector_size as usize => {
+                            output[offset..offset + state.sector_size as usize]
+                                .copy_from_slice(&sector_data);
+                            ok_count += 1;
+                        }
+                        _ => {
+                            failed_sector_list.push(sector);
+                            fail_count += 1;
+                            debug!("Sector {} failed, filled with 0x{:02X}", sector, fill_byte);
+                        }
                     }
                 }
             }
@@ -499,10 +777,95 @@ fn process_chunk_with_merge(
 
             (output, ok_count, fail_count)
         }
-        Err(e) => {
-            // Complete failure - try sector by sector from the beginning
+        SectorReadResult::Timeout => {
+            // Bulk read timed out - try sector by sector from the beginning
             warn!(
-                "Chunk {}: bulk read failed ({}), trying sector-by-sector",
+                "Chunk {}: bulk read timed out after {:?}, trying sector-by-sector",
+                chunk_id, read_timeout
+            );
+
+            let mut output = vec![fill_byte; expected_bytes as usize];
+            let mut ok_count = 0u64;
+            let mut fail_count = 0u64;
+
+            for sector_idx in 0..sector_count {
+                let sector = start_sector + sector_idx;
+                let offset = sector_idx as usize * state.sector_size as usize;
+
+                if consistency_check {
+                    let consistency_result = read_sector_with_consistency(
+                        reader,
+                        sector,
+                        read_timeout,
+                        recovery_config.consistency_reads,
+                        &mut variant_store.as_mut(),
+                        pass_number,
+                    );
+
+                    if consistency_result.success {
+                        output[offset..offset + state.sector_size as usize]
+                            .copy_from_slice(&consistency_result.data);
+                        ok_count += 1;
+
+                        if consistency_result.confidence < recovery_config.consistency_threshold {
+                            uncertain_sectors.push(UncertainSector {
+                                sector,
+                                confidence: consistency_result.confidence,
+                                variants_saved: consistency_result.variants_count,
+                                chosen_variant: Some(0), // Always choose first/most common
+                            });
+                        }
+                    } else {
+                        failed_sector_list.push(sector);
+                        fail_count += 1;
+                    }
+                } else {
+                    match reader.read_sectors_with_timeout(sector, 1, read_timeout) {
+                        SectorReadResult::Ok(sector_data) if sector_data.len() == state.sector_size as usize => {
+                            output[offset..offset + state.sector_size as usize]
+                                .copy_from_slice(&sector_data);
+                            ok_count += 1;
+                        }
+                        _ => {
+                            failed_sector_list.push(sector);
+                            fail_count += 1;
+                            debug!("Sector {} failed/timeout, filled with 0x{:02X}", sector, fill_byte);
+                        }
+                    }
+                }
+            }
+
+            if ok_count > 0 {
+                logger.log(ForensicEvent::ReadSuccess {
+                    sector_start: start_sector,
+                    sector_count: ok_count,
+                    duration_ms: read_start.elapsed().as_millis() as u64,
+                    bytes_read: ok_count * state.sector_size as u64,
+                    timestamp: Utc::now(),
+                })?;
+            }
+
+            if fail_count > 0 {
+                logger.log(ForensicEvent::ReadFailure {
+                    sector_start: start_sector,
+                    sector_count: fail_count,
+                    error: format!("{} sectors timed out or unreadable", fail_count),
+                    duration_ms: read_start.elapsed().as_millis() as u64,
+                    timestamp: Utc::now(),
+                })?;
+            }
+
+            warn!(
+                "Chunk {}: {} sectors OK, {} sectors failed (filled with 0x{:02X})",
+                chunk_id, ok_count, fail_count, fill_byte
+            );
+
+            (output, ok_count, fail_count)
+        }
+        SectorReadResult::IoError(ref e) => {
+            // I/O error - try sector by sector from the beginning
+            warn!(
+                "Chunk {}: bulk read failed (I/O error: {}), trying sector-by-sector",
                 chunk_id, e
             );
 
@@ -514,16 +877,130 @@ fn process_chunk_with_merge(
                 let sector = start_sector + sector_idx;
                 let offset = sector_idx as usize * state.sector_size as usize;
 
-                match reader.read_sectors_sync(sector, 1) {
-                    Ok(sector_data) if sector_data.len() == state.sector_size as usize => {
+                if consistency_check {
+                    let consistency_result = read_sector_with_consistency(
+                        reader,
+                        sector,
+                        read_timeout,
+                        recovery_config.consistency_reads,
+                        &mut variant_store.as_mut(),
+                        pass_number,
+                    );
+
+                    if consistency_result.success {
                         output[offset..offset + state.sector_size as usize]
-                            .copy_from_slice(&sector_data);
+                            .copy_from_slice(&consistency_result.data);
                         ok_count += 1;
-                    }
-                    Ok(_) | Err(_) => {
+
+                        if consistency_result.confidence < recovery_config.consistency_threshold {
+                            uncertain_sectors.push(UncertainSector {
+                                sector,
+                                confidence: consistency_result.confidence,
+                                variants_saved: consistency_result.variants_count,
+                                chosen_variant: Some(0),
+                            });
+                        }
+                    } else {
                         failed_sector_list.push(sector);
                         fail_count += 1;
-                        debug!("Sector {} failed, filled with 0x{:02X}", sector, fill_byte);
+                    }
+                } else {
+                    match reader.read_sectors_with_timeout(sector, 1, read_timeout) {
+                        SectorReadResult::Ok(sector_data) if sector_data.len() == state.sector_size as usize => {
+                            output[offset..offset + state.sector_size as usize]
+                                .copy_from_slice(&sector_data);
+                            ok_count += 1;
+                        }
+                        _ => {
+                            failed_sector_list.push(sector);
+                            fail_count += 1;
+                            debug!("Sector {} failed, filled with 0x{:02X}", sector, fill_byte);
+                        }
+                    }
+                }
+            }
+
+            if ok_count > 0 {
+                logger.log(ForensicEvent::ReadSuccess {
+                    sector_start: start_sector,
+                    sector_count: ok_count,
+                    duration_ms: read_start.elapsed().as_millis() as u64,
+                    bytes_read: ok_count * state.sector_size as u64,
+                    timestamp: Utc::now(),
+                })?;
+            }
+
+            if fail_count > 0 {
+                logger.log(ForensicEvent::ReadFailure {
+                    sector_start: start_sector,
+                    sector_count: fail_count,
+                    error: format!("{} sectors unreadable", fail_count),
+                    duration_ms: read_start.elapsed().as_millis() as u64,
+                    timestamp: Utc::now(),
+                })?;
+            }
+
+            warn!(
+                "Chunk {}: {} sectors OK, {} sectors failed (filled with 0x{:02X})",
+                chunk_id, ok_count, fail_count, fill_byte
+            );
+
+            (output, ok_count, fail_count)
+        }
+        SectorReadResult::DeviceLost => {
+            // Device lost - try sector by sector from the beginning
+            warn!(
+                "Chunk {}: bulk read failed (device lost), trying sector-by-sector",
+                chunk_id
+            );
+
+            let mut output = vec![fill_byte; expected_bytes as usize];
+            let mut ok_count = 0u64;
+            let mut fail_count = 0u64;
+
+            for sector_idx in 0..sector_count {
+                let sector = start_sector + sector_idx;
+                let offset = sector_idx as usize * state.sector_size as usize;
+
+                if consistency_check {
+                    let consistency_result = read_sector_with_consistency(
+                        reader,
+                        sector,
+                        read_timeout,
+                        recovery_config.consistency_reads,
+                        &mut variant_store.as_mut(),
+                        pass_number,
+                    );
+
+                    if consistency_result.success {
+                        output[offset..offset + state.sector_size as usize]
+                            .copy_from_slice(&consistency_result.data);
+                        ok_count += 1;
+
+                        if consistency_result.confidence < recovery_config.consistency_threshold {
+                            uncertain_sectors.push(UncertainSector {
+                                sector,
+                                confidence: consistency_result.confidence,
+                                variants_saved: consistency_result.variants_count,
+                                chosen_variant: Some(0), // Always choose first/most common
+                            });
+                        }
+                    } else {
+                        failed_sector_list.push(sector);
+                        fail_count += 1;
+                    }
+                } else {
+                    match reader.read_sectors_with_timeout(sector, 1, read_timeout) {
+                        SectorReadResult::Ok(sector_data) if sector_data.len() == state.sector_size as usize => {
+                            output[offset..offset + state.sector_size as usize]
+                                .copy_from_slice(&sector_data);
+                            ok_count += 1;
+                        }
+                        _ => {
+                            failed_sector_list.push(sector);
+                            fail_count += 1;
+                            debug!("Sector {} failed, filled with 0x{:02X}", sector, fill_byte);
+                        }
                     }
                 }
             }
@@ -662,6 +1139,9 @@ fn process_chunk_with_merge(
 
         // Use the actual list of failed sectors (exact positions, not assumed at end)
         new_meta.sectors_failed = failed_sector_list.clone();
+
+        // Add uncertain sectors from consistency checking
+        new_meta.sectors_uncertain = uncertain_sectors;
 
         // Merge with existing metadata (additive - keeps best information)
         let merged_meta = merge_chunk_meta(existing_meta, &new_meta);
@@ -909,6 +1389,8 @@ mod tests {
             skip_complete: false,
             merge_strategy: MergeStrategy::KeepBest,
             fill_byte: 0x00,
+            timing: TimingConfig::default(),
+            recovery_config: RecoveryConfig::default(),
         };
 
         let chunks = determine_chunks(&state, &options).unwrap();
@@ -931,6 +1413,8 @@ mod tests {
             skip_complete: false,
             merge_strategy: MergeStrategy::KeepBest,
             fill_byte: 0x00,
+            timing: TimingConfig::default(),
+            recovery_config: RecoveryConfig::default(),
         };
 
         let chunks = determine_chunks(&state, &options).unwrap();
@@ -953,6 +1437,8 @@ mod tests {
             skip_complete: false,
             merge_strategy: MergeStrategy::KeepBest,
             fill_byte: 0x00,
+            timing: TimingConfig::default(),
+            recovery_config: RecoveryConfig::default(),
         };
 
         let chunks = determine_chunks(&state, &options).unwrap();

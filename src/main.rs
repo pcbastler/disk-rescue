@@ -513,6 +513,14 @@ async fn main() -> Result<()> {
             let fill_byte_value = get_fill_byte(fill_byte.as_deref(), session_config.as_ref())?;
             let read_mode_value = get_read_mode(read_mode.as_deref(), session_config.as_ref());
 
+            // Get timing and recovery config from session config or use defaults
+            let timing_config = session_config.as_ref()
+                .map(|c| c.timing.clone())
+                .unwrap_or_default();
+            let recovery_config = session_config.as_ref()
+                .map(|c| c.recovery.clone())
+                .unwrap_or_default();
+
             let options = RunOptions {
                 output_dir,
                 pass,
@@ -526,6 +534,8 @@ async fn main() -> Result<()> {
                 skip_complete: true, // Always resume by default
                 merge_strategy: recovery::MergeStrategy::KeepBest,
                 fill_byte: fill_byte_value,
+                timing: timing_config,
+                recovery_config,
             };
 
             let result = run_recovery(options)?;

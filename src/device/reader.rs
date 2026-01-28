@@ -186,6 +186,77 @@ impl SectorReader {
         }
     }
 
+    /// Read sectors with timeout (synchronous, uses thread)
+    ///
+    /// Returns SectorReadResult indicating success, timeout, or error.
+    pub fn read_sectors_with_timeout(
+        &mut self,
+        start_sector: u64,
+        count: u64,
+        timeout: Duration,
+    ) -> SectorReadResult {
+        use std::sync::mpsc;
+        use std::thread;
+
+        // Clone the path and parameters for the thread
+        let path = self.path.clone();
+        let sector_size = self.sector_size;
+        let read_mode = self.read_mode;
+
+        // Create channel for result
+        let (tx, rx) = mpsc::channel();
+
+        // Spawn thread to do the actual read
+        let handle = thread::spawn(move || {
+            let mut reader = SectorReader::new(&path, sector_size, read_mode);
+            let result = reader.open().and_then(|_| reader.read_sectors_sync(start_sector, count));
+            let _ = tx.send(result);
+        });
+
+        // Wait for result with timeout
+        match rx.recv_timeout(timeout) {
+            Ok(Ok(data)) => {
+                // Clean up thread
+                let _ = handle.join();
+                SectorReadResult::Ok(data)
+            }
+            Ok(Err(e)) => {
+                // Clean up thread
+                let _ = handle.join();
+                let err_str = e.to_string();
+                if err_str.contains("No such device")
+                    || err_str.contains("device not configured")
+                    || err_str.contains("No medium found")
+                {
+                    SectorReadResult::DeviceLost
+                } else {
+                    SectorReadResult::IoError(err_str)
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Thread may still be running (blocked on I/O)
+                // We can't safely kill it, but we return timeout
+                // The thread will eventually complete or be killed when process exits
+                tracing::warn!(
+                    "Read timeout after {:?} for sectors {}-{}",
+                    timeout,
+                    start_sector,
+                    start_sector + count - 1
+                );
+                SectorReadResult::Timeout
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                // Thread panicked or channel was closed
+                SectorReadResult::IoError("Reader thread disconnected".to_string())
+            }
+        }
+    }
+
+    /// Read a single sector with timeout
+    pub fn read_single_with_timeout(&mut self, sector: u64, timeout: Duration) -> SectorReadResult {
+        self.read_sectors_with_timeout(sector, 1, timeout)
+    }
+
     /// Read using buffered I/O
     fn read_buffered(&mut self, offset: u64, size: usize) -> Result<Vec<u8>> {
         let file = self.file.as_mut().ok_or_else(|| anyhow::anyhow!("Device not open"))?;
