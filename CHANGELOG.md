@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Add incremental updates to the 2D chunk map display during recovery, significantly improving the performance and responsiveness of the map by only redrawing cells that have changed. This enhancement provides users with a more efficient real-time visual feedback experience during recovery operations.
 - Add live 2D chunk map display during recovery with the `--map` option in the `run` command, providing real-time visual feedback on recovery progress and chunk status.
 - Add 2D chunk map visualization to the `status` command, allowing users to view a graphical representation of chunk recovery status, enhancing the ability to quickly assess recovery progress and identify damaged regions.
 - Show counts of partial and failed chunks in the progress bar, providing users with more detailed feedback on the recovery process status.
