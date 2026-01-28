@@ -345,18 +345,28 @@ async fn main() -> Result<()> {
             output,
             sector_size,
             sectors_per_chunk,
-            read_mode: _,
-            usb_hub: _,
-            usb_port: _,
+            read_mode,
+            usb_hub,
+            usb_port,
             no_power_control: _,
         } => {
             info!("Initializing recovery session");
+
+            let read_mode = match read_mode.as_str() {
+                "direct" => config::ReadMode::Direct,
+                "buffered" => config::ReadMode::Buffered,
+                "direct_sync" => config::ReadMode::DirectSync,
+                _ => config::ReadMode::Direct,
+            };
 
             let options = InitOptions {
                 device_path: device,
                 output_dir: output.clone(),
                 sector_size,
                 sectors_per_chunk,
+                read_mode,
+                usb_hub,
+                usb_port,
             };
 
             let result = init_session(options)?;

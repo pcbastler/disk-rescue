@@ -3,7 +3,9 @@
 //! Reads sectors from the source device and writes chunk files.
 
 use anyhow::{bail, Context, Result};
+use chrono::Utc;
 use indicatif::{ProgressBar, ProgressStyle};
+use sha2::{Sha256, Digest};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -13,7 +15,8 @@ use tracing::{debug, error, info, warn};
 use crate::chunk::{ChunkMeta, ChunkStatus};
 use crate::config::ReadMode;
 use crate::device::SectorReader;
-use crate::recovery::{load_session, RecoveryState};
+use crate::logging::{ForensicEvent, ForensicLogger, SessionOutcome};
+use crate::recovery::{load_session, RecoveryState, RecoveryStats};
 
 /// Options for running recovery
 pub struct RunOptions {
@@ -57,6 +60,23 @@ pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
     info!("Resuming session: {}", state.session_id);
     info!("Device: {:?}", state.device_info.as_ref().map(|d| &d.path));
 
+    // Set up forensic logging
+    let logs_dir = options.output_dir.join("logs");
+    fs::create_dir_all(&logs_dir).ok();
+    let log_path = logs_dir.join("forensic.jsonl");
+    let mut logger = ForensicLogger::new(&log_path)
+        .context("Failed to create forensic logger")?;
+
+    // Log session start
+    if let Some(ref config) = state.config_snapshot {
+        logger.log(ForensicEvent::SessionStart {
+            session_id: state.session_id,
+            config: Box::new(config.clone()),
+            device_info: state.device_info.clone(),
+            timestamp: Utc::now(),
+        })?;
+    }
+
     // Get device path from state
     let device_path = state
         .device_info
@@ -73,6 +93,16 @@ pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
 
     if chunks_to_process.is_empty() {
         info!("No chunks to process");
+
+        // Log session end
+        logger.log(ForensicEvent::SessionEnd {
+            session_id: state.session_id,
+            stats: RecoveryStats::default(),
+            outcome: SessionOutcome::Complete,
+            timestamp: Utc::now(),
+        })?;
+        logger.flush()?;
+
         return Ok(RunResult {
             chunks_processed: 0,
             chunks_complete: 0,
@@ -114,6 +144,21 @@ pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
     for chunk_id in chunks_to_process {
         progress.set_message(format!("Chunk {}", chunk_id));
 
+        // Calculate sector range for logging
+        let start_sector = chunk_id as u64 * state.sectors_per_chunk;
+        let end_sector = ((chunk_id as u64 + 1) * state.sectors_per_chunk - 1)
+            .min(state.total_sectors.saturating_sub(1));
+
+        // Log chunk start
+        logger.log(ForensicEvent::ChunkStart {
+            chunk_id,
+            start_sector,
+            end_sector,
+            timestamp: Utc::now(),
+        })?;
+
+        let chunk_start_time = Instant::now();
+
         match process_chunk(
             chunk_id,
             &state,
@@ -121,12 +166,22 @@ pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
             &chunks_dir,
             &meta_dir,
             options.dry_run,
+            &mut logger,
         ) {
             Ok(chunk_result) => {
                 result.chunks_processed += 1;
                 result.sectors_read += chunk_result.sectors_read;
                 result.sectors_failed += chunk_result.sectors_failed;
                 result.bytes_written += chunk_result.bytes_written;
+
+                // Log chunk complete
+                logger.log(ForensicEvent::ChunkComplete {
+                    chunk_id,
+                    status: chunk_result.status.clone(),
+                    checksum: chunk_result.checksum.clone(),
+                    duration_ms: chunk_start_time.elapsed().as_millis() as u64,
+                    timestamp: Utc::now(),
+                })?;
 
                 match chunk_result.status {
                     ChunkStatus::Complete => result.chunks_complete += 1,
@@ -137,6 +192,16 @@ pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
             }
             Err(e) => {
                 error!("Failed to process chunk {}: {}", chunk_id, e);
+
+                // Log chunk complete with failed status
+                logger.log(ForensicEvent::ChunkComplete {
+                    chunk_id,
+                    status: ChunkStatus::Failed,
+                    checksum: None,
+                    duration_ms: chunk_start_time.elapsed().as_millis() as u64,
+                    timestamp: Utc::now(),
+                })?;
+
                 result.chunks_failed += 1;
                 result.chunks_processed += 1;
             }
@@ -149,6 +214,32 @@ pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
 
     result.duration = start_time.elapsed();
 
+    // Determine session outcome
+    let outcome = if result.chunks_failed == 0 && result.chunks_partial == 0 {
+        SessionOutcome::Complete
+    } else if result.chunks_complete > 0 {
+        SessionOutcome::PartialSuccess
+    } else {
+        SessionOutcome::Error("All chunks failed".to_string())
+    };
+
+    // Log session end
+    logger.log(ForensicEvent::SessionEnd {
+        session_id: state.session_id,
+        stats: RecoveryStats {
+            chunks_complete: result.chunks_complete,
+            chunks_partial: result.chunks_partial,
+            chunks_failed: result.chunks_failed,
+            sectors_read_ok: result.sectors_read,
+            sectors_read_failed: result.sectors_failed,
+            power_cycles: 0,
+            total_time_ms: result.duration.as_millis() as u64,
+        },
+        outcome,
+        timestamp: Utc::now(),
+    })?;
+    logger.flush()?;
+
     Ok(result)
 }
 
@@ -158,6 +249,7 @@ struct ChunkProcessResult {
     sectors_read: u64,
     sectors_failed: u64,
     bytes_written: u64,
+    checksum: Option<String>,
 }
 
 /// Process a single chunk
@@ -168,6 +260,7 @@ fn process_chunk(
     chunks_dir: &Path,
     meta_dir: &Path,
     dry_run: bool,
+    logger: &mut ForensicLogger,
 ) -> Result<ChunkProcessResult> {
     // Calculate sector range for this chunk
     let start_sector = chunk_id as u64 * state.sectors_per_chunk;
@@ -181,8 +274,43 @@ fn process_chunk(
         chunk_id, start_sector, end_sector, sector_count, expected_bytes
     );
 
+    // Log read attempt
+    logger.log(ForensicEvent::ReadAttempt {
+        sector_start: start_sector,
+        sector_count,
+        attempt: 1,
+        timestamp: Utc::now(),
+    })?;
+
     // Read sectors
-    let data = reader.read_sectors_sync(start_sector, sector_count)?;
+    let read_start = Instant::now();
+    let read_result = reader.read_sectors_sync(start_sector, sector_count);
+    let read_duration_ms = read_start.elapsed().as_millis() as u64;
+
+    let data = match read_result {
+        Ok(data) => {
+            // Log read success
+            logger.log(ForensicEvent::ReadSuccess {
+                sector_start: start_sector,
+                sector_count,
+                duration_ms: read_duration_ms,
+                bytes_read: data.len() as u64,
+                timestamp: Utc::now(),
+            })?;
+            data
+        }
+        Err(e) => {
+            // Log read failure
+            logger.log(ForensicEvent::ReadFailure {
+                sector_start: start_sector,
+                sector_count,
+                error: e.to_string(),
+                duration_ms: read_duration_ms,
+                timestamp: Utc::now(),
+            })?;
+            return Err(e);
+        }
+    };
 
     // Check if we got the expected amount of data
     let actual_bytes = data.len() as u64;
@@ -296,11 +424,22 @@ fn process_chunk(
         );
     }
 
+    // Compute checksum for successfully read data
+    let checksum = if !data.is_empty() {
+        let mut hasher = Sha256::new();
+        hasher.update(&data);
+        let hash = hasher.finalize();
+        Some(hash.iter().map(|b| format!("{:02x}", b)).collect())
+    } else {
+        None
+    };
+
     Ok(ChunkProcessResult {
         status,
         sectors_read,
         sectors_failed,
         bytes_written,
+        checksum,
     })
 }
 

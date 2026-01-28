@@ -8,6 +8,10 @@ use std::path::{Path, PathBuf};
 use tracing::info;
 
 use crate::chunk::ChunkMeta;
+use crate::config::{
+    Config, DeviceConfig, OutputConfig, PowerConfig, TimingConfig,
+    RecoveryConfig, LoggingConfig, ReadMode,
+};
 use crate::device::DeviceInfo;
 use crate::recovery::RecoveryState;
 
@@ -21,6 +25,12 @@ pub struct InitOptions {
     pub sector_size: Option<u32>,
     /// Sectors per chunk
     pub sectors_per_chunk: u64,
+    /// Read mode
+    pub read_mode: ReadMode,
+    /// USB hub for power control
+    pub usb_hub: Option<String>,
+    /// USB port for power control
+    pub usb_port: Option<u8>,
 }
 
 /// Result of initialization
@@ -73,6 +83,37 @@ pub fn init_session(options: InitOptions) -> Result<InitResult> {
         options.sectors_per_chunk,
     );
     state.device_info = Some(device_info.clone());
+
+    // Step 6.5: Create config snapshot for forensic logging
+    let config = Config {
+        device: DeviceConfig {
+            path: device_path.clone(),
+            sector_size: Some(sector_size),
+            total_sectors: Some(device_info.total_sectors),
+            device_type: None,
+            read_mode: options.read_mode,
+        },
+        output: OutputConfig {
+            directory: options.output_dir.clone(),
+            sectors_per_chunk: options.sectors_per_chunk,
+            bad_sector_fill: 0x00,
+            sparse_output: false,
+        },
+        power: PowerConfig {
+            enabled: options.usb_hub.is_some(),
+            usb_hub: options.usb_hub.clone().unwrap_or_default(),
+            usb_port: options.usb_port.unwrap_or(0),
+            power_off_ms: 2000,
+            power_on_wait_ms: 1000,
+            device_timeout_ms: 30000,
+            min_cycle_interval_ms: 5000,
+        },
+        timing: TimingConfig::default(),
+        recovery: RecoveryConfig::default(),
+        logging: LoggingConfig::default(),
+        passes: vec![],
+    };
+    state.config_snapshot = Some(config);
 
     // Step 7: Save state
     let state_path = options.output_dir.join("state.json");
@@ -169,6 +210,9 @@ mod tests {
             output_dir: output_dir.clone(),
             sector_size: None,
             sectors_per_chunk: 1000,
+            read_mode: ReadMode::Buffered,
+            usb_hub: None,
+            usb_port: None,
         };
 
         let result = init_session(options).unwrap();
