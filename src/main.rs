@@ -449,13 +449,21 @@ async fn main() -> Result<()> {
             verify,
             keep_chunks,
         } => {
-            // TODO: Implement finalize command
-            println!("Finalize command not yet implemented");
-            println!("Output: {:?}", output);
-            println!("Fill byte: {}", fill_byte);
-            println!("Sparse: {}", sparse);
-            println!("Verify: {}", verify);
-            println!("Keep chunks: {}", keep_chunks);
+            info!("Finalizing recovery");
+
+            let fill_byte = parse_fill_byte(&fill_byte)?;
+            let output_dir = std::env::current_dir()?;
+
+            let options = chunk::FinalizeOptions {
+                fill_byte,
+                sparse,
+                verify,
+                keep_chunks,
+                show_progress: true,
+            };
+
+            let result = chunk::finalize(&output_dir, &output, options)?;
+            chunk::print_finalize_summary(&result, &output);
         }
 
         Commands::Report {
