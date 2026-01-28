@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Read speed throttling to minimize stress on failing drives, including sector and chunk delays, maximum read speed limits, and adaptive throttling that adjusts based on error rates.
 - Multi-pass recovery with configurable strategies (Quick Scan, Thorough, Aggressive, Final Verification)
 - USB power cycling integration via `uhubctl` for recovering stuck devices
 - Consistency checking with multiple reads per sector and confidence scoring
