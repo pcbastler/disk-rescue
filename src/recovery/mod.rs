@@ -13,6 +13,9 @@ mod verify;
 mod multipass;
 mod variants;
 
+#[cfg(test)]
+mod sector_position_tests;
+
 pub use orchestrator::*;
 pub use pass::*;
 pub use consistency::*;
