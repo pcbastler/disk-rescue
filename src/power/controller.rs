@@ -166,7 +166,7 @@ impl PowerController {
         Ok(())
     }
 
-    /// Wait for the device to appear
+    /// Wait for the device to appear (async)
     pub async fn wait_for_device(&self) -> Result<Option<Duration>> {
         let device_path = match &self.device_path {
             Some(p) => p,
@@ -189,6 +189,38 @@ impl PowerController {
                 return Ok(Some(appear_time));
             }
             tokio::time::sleep(poll_interval).await;
+        }
+
+        warn!(
+            "Device did not appear within {:?}",
+            self.device_timeout
+        );
+        Ok(None)
+    }
+
+    /// Wait for the device to appear (synchronous)
+    pub fn wait_for_device_sync(&self) -> Result<Option<Duration>> {
+        let device_path = match &self.device_path {
+            Some(p) => p,
+            None => {
+                // No device path configured, just wait a fixed time
+                std::thread::sleep(Duration::from_secs(2));
+                return Ok(None);
+            }
+        };
+
+        let start = Instant::now();
+        let poll_interval = Duration::from_millis(100);
+
+        debug!("Waiting for device {:?} to appear...", device_path);
+
+        while start.elapsed() < self.device_timeout {
+            if device_path.exists() {
+                let appear_time = start.elapsed();
+                info!("Device appeared after {:?}", appear_time);
+                return Ok(Some(appear_time));
+            }
+            std::thread::sleep(poll_interval);
         }
 
         warn!(
@@ -221,7 +253,7 @@ impl PowerController {
         }
     }
 
-    /// Perform a complete power cycle
+    /// Perform a complete power cycle (async)
     pub async fn cycle(&mut self, reason: PowerCycleReason) -> Result<PowerCycleResult> {
         info!("Starting power cycle (reason: {:?})", reason);
         let start = Instant::now();
@@ -251,6 +283,58 @@ impl PowerController {
         if device_returned {
             debug!("Waiting {:?} for device to settle", self.settle_duration);
             tokio::time::sleep(self.settle_duration).await;
+        }
+
+        // Update state
+        self.last_cycle = Some(Instant::now());
+        self.cycle_count += 1;
+        self.successful_reads_after_cycle = 0;
+        self.failed_reads_after_cycle = 0;
+
+        let result = PowerCycleResult {
+            duration: start.elapsed(),
+            device_returned,
+            device_appear_time,
+        };
+
+        info!(
+            "Power cycle complete: duration={:?}, device_returned={}",
+            result.duration, result.device_returned
+        );
+
+        Ok(result)
+    }
+
+    /// Perform a complete power cycle (synchronous)
+    pub fn cycle_sync(&mut self, reason: PowerCycleReason) -> Result<PowerCycleResult> {
+        info!("Starting power cycle (reason: {:?})", reason);
+        let start = Instant::now();
+
+        // Enforce minimum interval
+        let wait_time = self.time_until_can_cycle();
+        if wait_time > Duration::ZERO {
+            debug!("Waiting {:?} before power cycle", wait_time);
+            std::thread::sleep(wait_time);
+        }
+
+        // Phase 1: Power off
+        self.power_off()?;
+
+        // Phase 2: Wait for discharge
+        debug!("Waiting {:?} for discharge", self.power_off_duration);
+        std::thread::sleep(self.power_off_duration);
+
+        // Phase 3: Power on
+        self.power_on()?;
+
+        // Phase 4: Wait for device
+        let device_appear_time = self.wait_for_device_sync()?;
+        let device_returned = device_appear_time.is_some();
+
+        // Phase 5: Settle time
+        if device_returned {
+            debug!("Waiting {:?} for device to settle", self.settle_duration);
+            std::thread::sleep(self.settle_duration);
         }
 
         // Update state

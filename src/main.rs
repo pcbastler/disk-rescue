@@ -499,7 +499,7 @@ async fn main() -> Result<()> {
             to_chunk,
             reverse,
             dry_run,
-            no_power_cycle: _,
+            no_power_cycle,
             continue_on_error: _,
             fill_byte,
             read_mode,
@@ -521,6 +521,13 @@ async fn main() -> Result<()> {
                 .map(|c| c.recovery.clone())
                 .unwrap_or_default();
 
+            // Get power config (can be disabled via CLI flag)
+            let power_config = if no_power_cycle {
+                None
+            } else {
+                session_config.as_ref().map(|c| c.power.clone())
+            };
+
             let options = RunOptions {
                 output_dir,
                 pass,
@@ -536,6 +543,7 @@ async fn main() -> Result<()> {
                 fill_byte: fill_byte_value,
                 timing: timing_config,
                 recovery_config,
+                power_config,
             };
 
             let result = run_recovery(options)?;

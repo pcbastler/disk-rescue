@@ -15,9 +15,10 @@ use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
 
 use crate::chunk::{ChunkMeta, ChunkStatus, UncertainSector};
-use crate::config::{PassConfig, ReadMode, TimingConfig, RecoveryConfig};
+use crate::config::{PassConfig, ReadMode, TimingConfig, RecoveryConfig, PowerConfig};
 use crate::device::{SectorReader, SectorReadResult};
 use crate::logging::{ForensicEvent, ForensicLogger, SessionOutcome};
+use crate::power::{PowerController, PowerCycleReason};
 use crate::recovery::{
     load_session, RecoveryState, RecoveryStats,
     PassHistory, PassRun, ChunkSelector, MergeStrategy,
@@ -56,6 +57,8 @@ pub struct RunOptions {
     pub timing: TimingConfig,
     /// Recovery configuration (consistency checking)
     pub recovery_config: RecoveryConfig,
+    /// Power cycling configuration (optional)
+    pub power_config: Option<PowerConfig>,
 }
 
 /// Result of a recovery run
@@ -154,6 +157,41 @@ pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
     // Open sector reader
     let mut reader = SectorReader::new(&device_path, state.sector_size, options.read_mode);
     reader.open().context("Failed to open device")?;
+
+    // Initialize power controller if enabled
+    let mut power_controller = if let Some(ref power_config) = options.power_config {
+        if power_config.enabled && !power_config.usb_hub.is_empty() {
+            // Check if uhubctl is available
+            match PowerController::check_uhubctl() {
+                Ok(true) => {
+                    let controller = PowerController::new(&power_config.usb_hub, power_config.usb_port)
+                        .with_device_path(&device_path)
+                        .with_power_off_duration(Duration::from_millis(power_config.power_off_ms))
+                        .with_settle_duration(Duration::from_millis(power_config.power_on_wait_ms))
+                        .with_device_timeout(Duration::from_millis(power_config.device_timeout_ms))
+                        .with_min_cycle_interval(Duration::from_millis(power_config.min_cycle_interval_ms));
+                    info!(
+                        "Power cycling enabled: hub={}, port={}",
+                        power_config.usb_hub, power_config.usb_port
+                    );
+                    Some(controller)
+                }
+                Ok(false) => {
+                    warn!("uhubctl not found - power cycling disabled");
+                    None
+                }
+                Err(e) => {
+                    warn!("Failed to check uhubctl: {} - power cycling disabled", e);
+                    None
+                }
+            }
+        } else {
+            debug!("Power cycling not configured");
+            None
+        }
+    } else {
+        None
+    };
 
     // Determine which chunks to process based on pass config
     let chunks_to_process = determine_chunks_for_pass(&state, &options, &pass_config)?;
@@ -275,6 +313,8 @@ pub fn run_recovery(options: RunOptions) -> Result<RunResult> {
             &options.recovery_config,
             pass_config.consistency_check,
             &mut variant_store,
+            &mut power_controller,
+            pass_config.power_cycle_on_error,
         ) {
             Ok(chunk_result) => {
                 result.chunks_processed += 1;
@@ -458,6 +498,129 @@ fn read_sector_with_timeout(
     }
 }
 
+/// Perform a power cycle if controller is available and cycling is enabled
+/// Returns true if power cycle was performed and device returned
+fn try_power_cycle(
+    power_controller: &mut Option<PowerController>,
+    reason: PowerCycleReason,
+    reader: &mut SectorReader,
+    logger: &mut ForensicLogger,
+) -> bool {
+    let controller = match power_controller.as_mut() {
+        Some(c) => c,
+        None => return false,
+    };
+
+    if !controller.can_cycle() {
+        debug!(
+            "Power cycle skipped - too soon (wait {:?})",
+            controller.time_until_can_cycle()
+        );
+        return false;
+    }
+
+    info!("Initiating power cycle due to {:?}", reason);
+
+    // Log power cycle start event
+    if let Err(e) = logger.log(ForensicEvent::PowerCycleStart {
+        reason: format!("{:?}", reason),
+        timestamp: Utc::now(),
+    }) {
+        warn!("Failed to log power cycle: {}", e);
+    }
+
+    // Close the reader before power cycling
+    reader.close();
+
+    // Perform power cycle
+    match controller.cycle_sync(reason) {
+        Ok(result) => {
+            // Log power cycle completion
+            if let Err(e) = logger.log(ForensicEvent::PowerCycleComplete {
+                duration_ms: result.duration.as_millis() as u64,
+                device_returned: result.device_returned,
+                timestamp: Utc::now(),
+            }) {
+                warn!("Failed to log power cycle completion: {}", e);
+            }
+
+            if result.device_returned {
+                info!(
+                    "Power cycle successful - device returned after {:?}",
+                    result.device_appear_time.unwrap_or_default()
+                );
+
+                // Re-open the reader
+                if let Err(e) = reader.open() {
+                    warn!("Failed to re-open device after power cycle: {}", e);
+                    return false;
+                }
+
+                true
+            } else {
+                warn!("Power cycle completed but device did not return");
+                false
+            }
+        }
+        Err(e) => {
+            warn!("Power cycle failed: {}", e);
+            // Try to re-open the reader anyway
+            if let Err(e) = reader.open() {
+                warn!("Failed to re-open device: {}", e);
+            }
+            false
+        }
+    }
+}
+
+/// Read a single sector with retry after power cycle
+fn read_sector_with_retry(
+    reader: &mut SectorReader,
+    sector: u64,
+    timeout: Duration,
+    power_controller: &mut Option<PowerController>,
+    power_cycle_on_error: bool,
+    logger: &mut ForensicLogger,
+    max_retries: u8,
+) -> SectorReadResult {
+    let mut attempts = 0u8;
+
+    loop {
+        attempts += 1;
+        let result = reader.read_sectors_with_timeout(sector, 1, timeout);
+
+        match &result {
+            SectorReadResult::Ok(_) => {
+                if let Some(ref mut controller) = power_controller {
+                    controller.report_read_result(true);
+                }
+                return result;
+            }
+            SectorReadResult::Timeout | SectorReadResult::IoError(_) | SectorReadResult::DeviceLost => {
+                if let Some(ref mut controller) = power_controller {
+                    controller.report_read_result(false);
+                }
+
+                // Check if we should retry with power cycle
+                if power_cycle_on_error && attempts <= max_retries {
+                    let reason = match &result {
+                        SectorReadResult::Timeout => PowerCycleReason::ReadTimeout,
+                        SectorReadResult::DeviceLost => PowerCycleReason::DeviceLost,
+                        _ => PowerCycleReason::ReadError,
+                    };
+
+                    if try_power_cycle(power_controller, reason, reader, logger) {
+                        debug!("Retrying sector {} after power cycle (attempt {})", sector, attempts + 1);
+                        continue;
+                    }
+                }
+
+                return result;
+            }
+        }
+    }
+}
+
 /// Read a sector with consistency checking
 ///
 /// Reads the sector multiple times and compares results.
@@ -587,6 +750,8 @@ fn process_chunk_with_merge(
     recovery_config: &RecoveryConfig,
     consistency_check: bool,
     variant_store: &mut Option<VariantStore>,
+    power_controller: &mut Option<PowerController>,
+    power_cycle_on_error: bool,
 ) -> Result<ChunkProcessResult> {
     // Calculate sector range for this chunk
     let start_sector = chunk_id as u64 * state.sectors_per_chunk;
@@ -698,21 +863,20 @@ fn process_chunk_with_merge(
         SectorReadResult::Ok(partial_data) => {
             // Partial read - we need to read sector by sector to find exact failures
             warn!(
-                "Chunk {}: bulk read got {} bytes, expected {} - falling back to sector-by-sector",
+                "Chunk {}: bulk read got {} bytes, expected {}",
                 chunk_id, partial_data.len(), expected_bytes
             );
 
             // Build output buffer with fill bytes
             let mut output = vec![fill_byte; expected_bytes as usize];
-            let mut ok_count = 0u64;
             let mut fail_count = 0u64;
 
             // Copy what we got from the bulk read (it's the beginning sectors)
             let bulk_sectors = partial_data.len() / state.sector_size as usize;
             output[..partial_data.len()].copy_from_slice(&partial_data);
-            ok_count = bulk_sectors as u64;
+            let mut ok_count = bulk_sectors as u64;
 
-            // Try to read remaining sectors one by one (with timeout)
+            // Try to read remaining sectors one by one (with timeout and optional power cycling)
             for sector_idx in bulk_sectors as u64..sector_count {
                 let sector = start_sector + sector_idx;
                 let offset = sector_idx as usize * state.sector_size as usize;
@@ -745,7 +909,12 @@ fn process_chunk_with_merge(
                         fail_count += 1;
                     }
                 } else {
-                    match reader.read_sectors_with_timeout(sector, 1, read_timeout) {
+                    // Use retry with power cycling for individual sectors
+                    let max_retries = if power_cycle_on_error { recovery_config.max_chunk_retries } else { 0 };
+                    match read_sector_with_retry(
+                        reader, sector, read_timeout,
+                        power_controller, power_cycle_on_error, logger, max_retries
+                    ) {
                         SectorReadResult::Ok(sector_data) if sector_data.len() == state.sector_size as usize => {
                             output[offset..offset + state.sector_size as usize]
                                 .copy_from_slice(&sector_data);
@@ -778,11 +947,18 @@ fn process_chunk_with_merge(
             (output, ok_count, fail_count)
         }
         SectorReadResult::Timeout => {
-            // Bulk read timed out - try sector by sector from the beginning
+            // Bulk read timed out - try power cycle first, then sector by sector
             warn!(
-                "Chunk {}: bulk read timed out after {:?}, trying sector-by-sector",
+                "Chunk {}: bulk read timed out after {:?}",
                 chunk_id, read_timeout
             );
+
+            // Try power cycle if enabled
+            if power_cycle_on_error {
+                if try_power_cycle(power_controller, PowerCycleReason::ReadTimeout, reader, logger) {
+                    info!("Power cycle completed, continuing with sector-by-sector read");
+                }
+            }
 
             let mut output = vec![fill_byte; expected_bytes as usize];
             let mut ok_count = 0u64;
@@ -820,7 +996,12 @@ fn process_chunk_with_merge(
                         fail_count += 1;
                     }
                 } else {
-                    match reader.read_sectors_with_timeout(sector, 1, read_timeout) {
+                    // Use retry with power cycling for individual sectors
+                    let max_retries = if power_cycle_on_error { recovery_config.max_chunk_retries } else { 0 };
+                    match read_sector_with_retry(
+                        reader, sector, read_timeout,
+                        power_controller, power_cycle_on_error, logger, max_retries
+                    ) {
                         SectorReadResult::Ok(sector_data) if sector_data.len() == state.sector_size as usize => {
                             output[offset..offset + state.sector_size as usize]
                                 .copy_from_slice(&sector_data);
@@ -863,11 +1044,18 @@ fn process_chunk_with_merge(
             (output, ok_count, fail_count)
         }
         SectorReadResult::IoError(ref e) => {
-            // I/O error - try sector by sector from the beginning
+            // I/O error - try power cycle first, then sector by sector
             warn!(
-                "Chunk {}: bulk read failed (I/O error: {}), trying sector-by-sector",
+                "Chunk {}: bulk read failed (I/O error: {})",
                 chunk_id, e
             );
+
+            // Try power cycle if enabled
+            if power_cycle_on_error {
+                if try_power_cycle(power_controller, PowerCycleReason::ReadError, reader, logger) {
+                    info!("Power cycle completed, continuing with sector-by-sector read");
+                }
+            }
 
             let mut output = vec![fill_byte; expected_bytes as usize];
             let mut ok_count = 0u64;
@@ -905,7 +1093,12 @@ fn process_chunk_with_merge(
                         fail_count += 1;
                     }
                 } else {
-                    match reader.read_sectors_with_timeout(sector, 1, read_timeout) {
+                    // Use retry with power cycling for individual sectors
+                    let max_retries = if power_cycle_on_error { recovery_config.max_chunk_retries } else { 0 };
+                    match read_sector_with_retry(
+                        reader, sector, read_timeout,
+                        power_controller, power_cycle_on_error, logger, max_retries
+                    ) {
                         SectorReadResult::Ok(sector_data) if sector_data.len() == state.sector_size as usize => {
                             output[offset..offset + state.sector_size as usize]
                                 .copy_from_slice(&sector_data);
@@ -948,11 +1141,29 @@ fn process_chunk_with_merge(
             (output, ok_count, fail_count)
         }
         SectorReadResult::DeviceLost => {
-            // Device lost - try sector by sector from the beginning
+            // Device lost - power cycle is essential here
             warn!(
-                "Chunk {}: bulk read failed (device lost), trying sector-by-sector",
+                "Chunk {}: bulk read failed (device lost)",
                 chunk_id
             );
+
+            // Log device lost event
+            if let Err(e) = logger.log(ForensicEvent::DeviceLost {
+                path: state.device_info.as_ref().map(|d| d.path.to_string_lossy().to_string()).unwrap_or_default(),
+                during_operation: true,
+                timestamp: Utc::now(),
+            }) {
+                warn!("Failed to log device lost: {}", e);
+            }
+
+            // Power cycle is critical when device is lost
+            if power_cycle_on_error {
+                if try_power_cycle(power_controller, PowerCycleReason::DeviceLost, reader, logger) {
+                    info!("Power cycle completed, device restored - continuing with sector-by-sector read");
+                } else {
+                    warn!("Power cycle failed or device did not return - will attempt reads anyway");
+                }
+            }
 
             let mut output = vec![fill_byte; expected_bytes as usize];
             let mut ok_count = 0u64;
@@ -990,7 +1201,12 @@ fn process_chunk_with_merge(
                         fail_count += 1;
                     }
                 } else {
-                    match reader.read_sectors_with_timeout(sector, 1, read_timeout) {
+                    // Use retry with power cycling for individual sectors
+                    let max_retries = if power_cycle_on_error { recovery_config.max_chunk_retries } else { 0 };
+                    match read_sector_with_retry(
+                        reader, sector, read_timeout,
+                        power_controller, power_cycle_on_error, logger, max_retries
+                    ) {
                         SectorReadResult::Ok(sector_data) if sector_data.len() == state.sector_size as usize => {
                             output[offset..offset + state.sector_size as usize]
                                 .copy_from_slice(&sector_data);
@@ -1391,6 +1607,7 @@ mod tests {
             fill_byte: 0x00,
             timing: TimingConfig::default(),
             recovery_config: RecoveryConfig::default(),
+            power_config: None,
         };
 
         let chunks = determine_chunks(&state, &options).unwrap();
@@ -1415,6 +1632,7 @@ mod tests {
             fill_byte: 0x00,
             timing: TimingConfig::default(),
             recovery_config: RecoveryConfig::default(),
+            power_config: None,
         };
 
         let chunks = determine_chunks(&state, &options).unwrap();
@@ -1439,6 +1657,7 @@ mod tests {
             fill_byte: 0x00,
             timing: TimingConfig::default(),
             recovery_config: RecoveryConfig::default(),
+            power_config: None,
         };
 
         let chunks = determine_chunks(&state, &options).unwrap();
