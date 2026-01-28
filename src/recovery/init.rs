@@ -1,0 +1,200 @@
+//! Recovery session initialization
+//!
+//! Creates the output directory structure and initial state for a recovery session.
+
+use anyhow::{bail, Context, Result};
+use std::fs;
+use std::path::{Path, PathBuf};
+use tracing::info;
+
+use crate::chunk::ChunkMeta;
+use crate::device::DeviceInfo;
+use crate::recovery::RecoveryState;
+
+/// Options for initializing a recovery session
+pub struct InitOptions {
+    /// Path to device or image file
+    pub device_path: PathBuf,
+    /// Output directory for recovery data
+    pub output_dir: PathBuf,
+    /// Sector size (None = auto-detect)
+    pub sector_size: Option<u32>,
+    /// Sectors per chunk
+    pub sectors_per_chunk: u64,
+}
+
+/// Result of initialization
+pub struct InitResult {
+    /// Session ID
+    pub session_id: uuid::Uuid,
+    /// Device information
+    pub device_info: DeviceInfo,
+    /// Total number of chunks
+    pub total_chunks: u32,
+    /// Path to state file
+    pub state_path: PathBuf,
+}
+
+/// Initialize a new recovery session
+pub fn init_session(options: InitOptions) -> Result<InitResult> {
+    // Step 1: Check device exists
+    if !options.device_path.exists() {
+        bail!("Device not found: {:?}", options.device_path);
+    }
+
+    // Step 2: Get device info
+    info!("Detecting device information...");
+    let device_info = DeviceInfo::from_path(&options.device_path)
+        .context("Failed to get device information")?;
+
+    info!("Device: {}", device_info.summary());
+
+    // Step 3: Determine sector size
+    let sector_size = options.sector_size.unwrap_or(device_info.logical_sector_size);
+
+    // Step 4: Check output directory
+    if options.output_dir.exists() {
+        let state_path = options.output_dir.join("state.json");
+        if state_path.exists() {
+            bail!(
+                "Recovery session already exists in {:?}. Use 'run' to resume or delete the directory to start fresh.",
+                options.output_dir
+            );
+        }
+    }
+
+    // Step 5: Create directory structure
+    info!("Creating output directory structure...");
+    create_directory_structure(&options.output_dir)?;
+
+    // Step 6: Create initial state
+    let mut state = RecoveryState::new(
+        device_info.total_sectors,
+        sector_size,
+        options.sectors_per_chunk,
+    );
+    state.device_info = Some(device_info.clone());
+
+    // Step 7: Save state
+    let state_path = options.output_dir.join("state.json");
+    state.save(&state_path).context("Failed to save state")?;
+
+    info!("Session initialized: {}", state.session_id);
+    info!("Total sectors: {}", state.total_sectors);
+    info!("Sectors per chunk: {}", state.sectors_per_chunk);
+    info!("Total chunks: {}", state.total_chunks);
+
+    // Step 8: Create initial chunk metadata
+    info!("Creating chunk metadata...");
+    create_chunk_metadata(&options.output_dir, &state)?;
+
+    Ok(InitResult {
+        session_id: state.session_id,
+        device_info,
+        total_chunks: state.total_chunks,
+        state_path,
+    })
+}
+
+/// Create the output directory structure
+fn create_directory_structure(output_dir: &Path) -> Result<()> {
+    // Main directories
+    let dirs = [
+        output_dir.to_path_buf(),
+        output_dir.join("chunks"),
+        output_dir.join("meta"),
+        output_dir.join("logs"),
+        output_dir.join("variants"),
+        output_dir.join("reports"),
+    ];
+
+    for dir in &dirs {
+        fs::create_dir_all(dir)
+            .with_context(|| format!("Failed to create directory: {:?}", dir))?;
+    }
+
+    Ok(())
+}
+
+/// Create initial chunk metadata files
+fn create_chunk_metadata(output_dir: &Path, state: &RecoveryState) -> Result<()> {
+    let meta_dir = output_dir.join("meta");
+
+    for chunk_id in 0..state.total_chunks {
+        let start_sector = chunk_id as u64 * state.sectors_per_chunk;
+        let end_sector = ((chunk_id as u64 + 1) * state.sectors_per_chunk - 1)
+            .min(state.total_sectors.saturating_sub(1));
+
+        let meta = ChunkMeta::new(chunk_id, start_sector, end_sector);
+
+        let meta_path = meta_dir.join(format!("{:06}.json", chunk_id));
+        let content = serde_json::to_string_pretty(&meta)
+            .context("Failed to serialize chunk metadata")?;
+        fs::write(&meta_path, content)
+            .with_context(|| format!("Failed to write {:?}", meta_path))?;
+    }
+
+    Ok(())
+}
+
+/// Check if a recovery session exists in the given directory
+pub fn session_exists(output_dir: &Path) -> bool {
+    output_dir.join("state.json").exists()
+}
+
+/// Load an existing session
+pub fn load_session(output_dir: &Path) -> Result<RecoveryState> {
+    let state_path = output_dir.join("state.json");
+    RecoveryState::load(&state_path).context("Failed to load recovery state")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+    use std::io::Write;
+
+    #[test]
+    fn test_init_session() {
+        // Create a temp directory and a test "device" file
+        let temp_dir = TempDir::new().unwrap();
+        let device_path = temp_dir.path().join("test_device.img");
+        let output_dir = temp_dir.path().join("recovery");
+
+        // Create a 1MB test file
+        let mut file = fs::File::create(&device_path).unwrap();
+        file.write_all(&vec![0u8; 1024 * 1024]).unwrap();
+
+        let options = InitOptions {
+            device_path,
+            output_dir: output_dir.clone(),
+            sector_size: None,
+            sectors_per_chunk: 1000,
+        };
+
+        let result = init_session(options).unwrap();
+
+        // Check result
+        assert!(result.total_chunks > 0);
+        assert!(result.state_path.exists());
+
+        // Check directories were created
+        assert!(output_dir.join("chunks").exists());
+        assert!(output_dir.join("meta").exists());
+        assert!(output_dir.join("logs").exists());
+
+        // Check state can be loaded
+        let state = load_session(&output_dir).unwrap();
+        assert_eq!(state.session_id, result.session_id);
+    }
+
+    #[test]
+    fn test_session_exists() {
+        let temp_dir = TempDir::new().unwrap();
+        assert!(!session_exists(temp_dir.path()));
+
+        // Create state file
+        fs::write(temp_dir.path().join("state.json"), "{}").unwrap();
+        assert!(session_exists(temp_dir.path()));
+    }
+}

@@ -19,6 +19,7 @@ mod util;
 use chunk::{ConcatOptions, MountOptions, StreamOptions};
 use config::Config;
 use device::DeviceInfo;
+use recovery::{InitOptions, init_session};
 
 #[derive(Parser)]
 #[command(name = "disk-rescue")]
@@ -340,26 +341,37 @@ async fn main() -> Result<()> {
             output,
             sector_size,
             sectors_per_chunk,
-            read_mode,
-            usb_hub,
-            usb_port,
-            no_power_control,
+            read_mode: _,
+            usb_hub: _,
+            usb_port: _,
+            no_power_control: _,
         } => {
             info!("Initializing recovery session");
-            info!("Device: {:?}", device);
-            info!("Output: {:?}", output);
-            info!("Sectors per chunk: {}", sectors_per_chunk);
-            
-            // TODO: Implement init command
-            println!("Init command not yet implemented");
-            println!("Device: {:?}", device);
-            println!("Output: {:?}", output);
-            println!("Sector size: {:?}", sector_size);
-            println!("Sectors per chunk: {}", sectors_per_chunk);
-            println!("Read mode: {}", read_mode);
-            println!("USB hub: {:?}", usb_hub);
-            println!("USB port: {:?}", usb_port);
-            println!("Power control: {}", !no_power_control);
+
+            let options = InitOptions {
+                device_path: device,
+                output_dir: output.clone(),
+                sector_size,
+                sectors_per_chunk,
+            };
+
+            let result = init_session(options)?;
+
+            println!();
+            println!("Recovery session initialized successfully!");
+            println!("=========================================");
+            println!("Session ID:     {}", result.session_id);
+            println!("Device:         {:?}", result.device_info.path);
+            println!("Device type:    {:?}", result.device_info.device_type);
+            println!("Total size:     {} bytes ({:.2} GB)",
+                result.device_info.total_bytes,
+                result.device_info.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0));
+            println!("Sector size:    {} bytes", result.device_info.logical_sector_size);
+            println!("Total sectors:  {}", result.device_info.total_sectors);
+            println!("Total chunks:   {}", result.total_chunks);
+            println!("Output dir:     {:?}", output);
+            println!();
+            println!("Next step: Run 'disk-rescue run' from {:?} to start recovery", output);
         }
 
         Commands::Run {
