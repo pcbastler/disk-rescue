@@ -23,6 +23,7 @@ Thumbs.db
 test_disk.img
 test123
 123
+tests/test_disk_recover/
 
 # Logs
 *.log
