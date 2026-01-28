@@ -1,6 +1,7 @@
 //! Main recovery orchestrator
 
 use anyhow::Result;
+use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 
@@ -23,7 +24,7 @@ impl Orchestrator {
 }
 
 /// Recovery statistics
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct RecoveryStats {
     pub chunks_complete: u32,
     pub chunks_partial: u32,

@@ -48,6 +48,8 @@ pub enum DeviceType {
     SataSsd,
     SataHdd,
     Usb,
+    /// Regular file (disk image)
+    File,
     Unknown,
 }
 

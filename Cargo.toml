@@ -60,6 +60,12 @@ humantime = "2"
 # Human-readable duration parsing
 humantime-serde = "1"
 
+# LRU cache for FUSE mount
+lru = "0.12"
+
+# FUSE filesystem (optional)
+fuser = { version = "0.15", optional = true }
+
 [dev-dependencies]
 tempfile = "3"
 assert_cmd = "2"
@@ -67,6 +73,7 @@ predicates = "3"
 
 [features]
 default = []
+fuse = ["fuser"]
 
 [profile.release]
 lto = true

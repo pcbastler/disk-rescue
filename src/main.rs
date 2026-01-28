@@ -16,7 +16,9 @@ mod report;
 mod progress;
 mod util;
 
+use chunk::{ConcatOptions, MountOptions, StreamOptions};
 use config::Config;
+use device::DeviceInfo;
 
 #[derive(Parser)]
 #[command(name = "disk-rescue")]
@@ -199,6 +201,106 @@ enum Commands {
         #[arg(short, long)]
         device: Option<PathBuf>,
     },
+
+    /// Concatenate chunks into a single raw image file
+    Concat {
+        /// Output image path
+        #[arg(short, long, default_value = "image.raw")]
+        output: PathBuf,
+
+        /// Fill byte for failed/missing sectors (hex, e.g., 0x00)
+        #[arg(long, default_value = "0x00")]
+        fill_byte: String,
+
+        /// Fill with 0xDEADBEEF pattern instead of fill byte
+        #[arg(long)]
+        fill_pattern: bool,
+
+        /// Error on missing chunks instead of filling
+        #[arg(long)]
+        strict: bool,
+
+        /// Hide progress bar
+        #[arg(long)]
+        no_progress: bool,
+    },
+
+    /// Stream chunks to stdout for piping to compression/network/dd
+    Stream {
+        /// Fill byte for failed/missing sectors (hex, e.g., 0x00)
+        #[arg(long, default_value = "0x00")]
+        fill_byte: String,
+
+        /// Fill with 0xDEADBEEF pattern instead of fill byte
+        #[arg(long)]
+        fill_pattern: bool,
+
+        /// Error on missing chunks instead of filling
+        #[arg(long)]
+        strict: bool,
+
+        /// Write progress to stderr
+        #[arg(long)]
+        progress: bool,
+
+        /// Buffer size for output (e.g., 1M, 4K)
+        #[arg(long, default_value = "1M")]
+        buffer_size: String,
+    },
+
+    /// Mount chunks as a FUSE filesystem (requires --features fuse)
+    Mount {
+        /// Mount point directory (required)
+        #[arg(short, long)]
+        mountpoint: PathBuf,
+
+        /// Fill byte for failed/missing sectors (hex, e.g., 0x00)
+        #[arg(long, default_value = "0x00")]
+        fill_byte: String,
+
+        /// Fill with 0xDEADBEEF pattern instead of fill byte
+        #[arg(long)]
+        fill_pattern: bool,
+
+        /// Virtual file name in the mount
+        #[arg(long, default_value = "disk.img")]
+        filename: String,
+
+        /// Run in foreground (don't daemonize)
+        #[arg(long)]
+        foreground: bool,
+
+        /// Cache size for chunk data in MB
+        #[arg(long, default_value = "64")]
+        cache_size_mb: usize,
+    },
+}
+
+/// Parse a hex string like "0x00" or "0xFF" into a u8
+fn parse_fill_byte(s: &str) -> Result<u8> {
+    let s = s.trim().to_lowercase();
+    if let Some(hex) = s.strip_prefix("0x") {
+        u8::from_str_radix(hex, 16).context("Invalid hex fill byte")
+    } else {
+        s.parse::<u8>().context("Invalid fill byte")
+    }
+}
+
+/// Parse a size string like "1M", "4K", "1024" into bytes
+fn parse_buffer_size(s: &str) -> Result<usize> {
+    let s = s.trim().to_uppercase();
+    if let Some(num) = s.strip_suffix("M") {
+        let n: usize = num.parse().context("Invalid buffer size")?;
+        Ok(n * 1024 * 1024)
+    } else if let Some(num) = s.strip_suffix("K") {
+        let n: usize = num.parse().context("Invalid buffer size")?;
+        Ok(n * 1024)
+    } else if let Some(num) = s.strip_suffix("G") {
+        let n: usize = num.parse().context("Invalid buffer size")?;
+        Ok(n * 1024 * 1024 * 1024)
+    } else {
+        s.parse::<usize>().context("Invalid buffer size")
+    }
 }
 
 fn setup_logging(verbose: u8, quiet: bool) -> Result<()> {
@@ -328,10 +430,106 @@ async fn main() -> Result<()> {
 
         Commands::Info { device } => {
             let device_path = device.unwrap_or_else(|| PathBuf::from("/dev/sda"));
-            
-            // TODO: Implement info command
-            println!("Info command not yet implemented");
-            println!("Device: {:?}", device_path);
+
+            let info = DeviceInfo::from_path(&device_path)?;
+
+            println!("Device Information");
+            println!("==================");
+            println!("Path:              {:?}", info.path);
+            println!("Type:              {:?}", info.device_type);
+            println!("Model:             {}", info.model.as_deref().unwrap_or("-"));
+            println!("Serial:            {}", info.serial.as_deref().unwrap_or("-"));
+            println!("Firmware:          {}", info.firmware.as_deref().unwrap_or("-"));
+            println!();
+            println!("Size:              {} bytes ({:.2} GB)",
+                info.total_bytes,
+                info.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0));
+            println!("Total Sectors:     {}", info.total_sectors);
+            println!("Logical Sector:    {} bytes", info.logical_sector_size);
+            println!("Physical Sector:   {} bytes", info.physical_sector_size);
+            if let Some(rpm) = info.rotation_rate {
+                if rpm == 0 {
+                    println!("Rotation:          SSD (non-rotational)");
+                } else {
+                    println!("Rotation:          {} RPM", rpm);
+                }
+            }
+        }
+
+        Commands::Concat {
+            output,
+            fill_byte,
+            fill_pattern,
+            strict,
+            no_progress,
+        } => {
+            info!("Concatenating chunks");
+
+            let fill_byte = parse_fill_byte(&fill_byte)?;
+            let output_dir = std::env::current_dir()?;
+
+            let options = ConcatOptions {
+                fill_byte,
+                fill_pattern,
+                strict,
+                show_progress: !no_progress,
+                ..Default::default()
+            };
+
+            let result = chunk::concat(&output_dir, &output, options)?;
+            chunk::print_concat_summary(&result, &output);
+        }
+
+        Commands::Stream {
+            fill_byte,
+            fill_pattern,
+            strict,
+            progress,
+            buffer_size,
+        } => {
+            let fill_byte = parse_fill_byte(&fill_byte)?;
+            let buffer_size = parse_buffer_size(&buffer_size)?;
+            let output_dir = std::env::current_dir()?;
+
+            let options = StreamOptions {
+                fill_byte,
+                fill_pattern,
+                strict,
+                show_progress: progress,
+                buffer_size,
+            };
+
+            let result = chunk::stream(&output_dir, options)?;
+
+            if progress {
+                eprintln!("Streamed {} bytes from {} chunks",
+                    result.bytes_written,
+                    result.chunks_processed);
+            }
+        }
+
+        Commands::Mount {
+            mountpoint,
+            fill_byte,
+            fill_pattern,
+            filename,
+            foreground,
+            cache_size_mb,
+        } => {
+            info!("Mounting FUSE filesystem");
+
+            let fill_byte = parse_fill_byte(&fill_byte)?;
+            let output_dir = std::env::current_dir()?;
+
+            let options = MountOptions {
+                fill_byte,
+                fill_pattern,
+                filename,
+                foreground,
+                cache_size_mb,
+            };
+
+            chunk::mount(&output_dir, &mountpoint, options)?;
         }
     }
 
