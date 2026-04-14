@@ -1,7 +1,8 @@
 # Disk Rescue
 
-**Sector-based data recovery tool for failing storage devices**
+> **Note:** This project is in early development. Some features are not yet fully tested.
 
+**Sector-based data recovery tool for failing storage devices**
 
 Disk Rescue is a specialized tool for recovering data from storage devices with failing controllers. It uses a multi-pass approach with USB power-cycling to handle devices that hang or crash during read operations.
 
