@@ -249,6 +249,10 @@ RUST_LOG=debug cargo run -- status
 
 This project was developed with AI assistance.
 
+## Disclaimer
+
+This software is provided "as is", without warranty of any kind. Use at your own risk. Repeated read attempts and power cycling may cause further damage to already failing hardware, potentially rendering the device completely unusable. The author assumes no liability for data loss, hardware damage, or any other damages resulting from the use of this tool.
+
 ## License
 
 Proprietary - See [LICENSE](LICENSE) file for details.
