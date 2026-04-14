@@ -2,6 +2,7 @@
 name = "disk-rescue"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.74"
 authors = ["Sebastian"]
 description = "Sector-based recovery tool for failing storage devices with USB power-cycling support"
 license = "LicenseRef-Proprietary"

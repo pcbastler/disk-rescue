@@ -29,7 +29,7 @@ Traditional tools like `ddrescue` could not handle this scenario effectively bec
 ## Requirements
 
 - Linux (tested on Ubuntu 24.04)
-- Rust 1.70+ (for building)
+- Rust 1.74+ (for building)
 - `uhubctl` (for USB power control, optional)
 - USB hub with per-port power switching (for power cycling)
 - USB enclosure for the failing drive
@@ -108,6 +108,7 @@ sudo disk-rescue run
 | `finalize` | Create final image with verification |
 | `report` | Generate HTML/JSON/text report |
 | `info` | Show device information |
+| `partitions` | List partitions on a device |
 
 ### Chunk Access Examples
 
@@ -155,7 +156,7 @@ read_timeout_ms = 10000
 [recovery]
 max_chunk_retries = 5
 consistency_reads = 3
-consistency_threshold = 0.8
+consistency_threshold = 0.66
 save_variants = true
 ```
 
@@ -166,9 +167,9 @@ See `config.example.toml` for full documentation of all options.
 | Pass | Name | Batch Size | Strategy |
 |------|------|------------|----------|
 | 1 | Quick Scan | 10,000 sectors | Fast coverage, skip on error |
-| 2 | Thorough | 1,000 sectors | Retry failed chunks |
-| 3 | Aggressive | 100 sectors | Reverse direction, smaller batches |
-| 4 | Final Verification | 1 sector | Consistency checking, 3 reads each |
+| 2 | Retry Failed | 1,000 sectors | Retry failed chunks, reverse direction |
+| 3 | Aggressive | 100 sectors | Alternating direction, smaller batches |
+| 4 | Final Verification | 100 sectors | Consistency checking, 3 reads each |
 
 ### Power Cycling
 
@@ -184,7 +185,7 @@ When a read timeout or I/O error is detected:
 
 - **Consistency checking**: Each sector read multiple times in Pass 4
 - **Variant storage**: Conflicting reads saved in `variants/` directory
-- **Confidence scoring**: Sectors with < 80% agreement flagged as uncertain
+- **Confidence scoring**: Sectors with < 66% agreement flagged as uncertain
 - **SHA256 checksums**: For each completed chunk
 - **Forensic logging**: All operations logged with timestamps
 
