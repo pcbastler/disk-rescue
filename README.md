@@ -2,8 +2,6 @@
 
 **Sector-based data recovery tool for failing storage devices**
 
-[![Build](https://git.apps.pcbastler.de/things/disk-rescue/actions/workflows/ci.yml/badge.svg)](https://git.apps.pcbastler.de/things/disk-rescue/actions)
-[![License: Proprietary](https://img.shields.io/badge/License-Proprietary-red.svg)](LICENSE)
 
 Disk Rescue is a specialized tool for recovering data from storage devices with failing controllers. It uses a multi-pass approach with USB power-cycling to handle devices that hang or crash during read operations.
 
