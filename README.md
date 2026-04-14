@@ -244,10 +244,11 @@ cargo test
 RUST_LOG=debug cargo run -- status
 ```
 
+## Development
+
+This project was developed with AI assistance.
+
 ## License
 
 Proprietary - See [LICENSE](LICENSE) file for details.
 
-## Contributing
-
-Contributions welcome! Please see [CHANGELOG.md](CHANGELOG.md) for recent changes.
